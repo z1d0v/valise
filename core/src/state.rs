@@ -1,0 +1,631 @@
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::chunker::ChunkMeta;
+use crate::protocol::{FileEntryWire, VersionVector};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VvOrdering {
+    Equal,
+    LocalDominates,
+    RemoteDominates,
+    Concurrent,
+}
+
+pub fn compare_vv(local: &VersionVector, remote: &VersionVector) -> VvOrdering {
+    let mut local_gt = false;
+    let mut remote_gt = false;
+
+    for (k, &lv) in local {
+        let rv = remote.get(k).copied().unwrap_or(0);
+        if lv > rv {
+            local_gt = true;
+        } else if rv > lv {
+            remote_gt = true;
+        }
+    }
+    for (k, &rv) in remote {
+        if !local.contains_key(k) && rv > 0 {
+            remote_gt = true;
+        }
+    }
+
+    match (local_gt, remote_gt) {
+        (false, false) => VvOrdering::Equal,
+        (true, false) => VvOrdering::LocalDominates,
+        (false, true) => VvOrdering::RemoteDominates,
+        (true, true) => VvOrdering::Concurrent,
+    }
+}
+
+pub fn merge_vv(a: &VersionVector, b: &VersionVector) -> VersionVector {
+    let mut out = a.clone();
+    for (k, &v) in b {
+        let e = out.entry(k.clone()).or_insert(0);
+        if v > *e {
+            *e = v;
+        }
+    }
+    out
+}
+
+pub fn increment_vv(v: &VersionVector, device_id: &str) -> VersionVector {
+    let mut out = v.clone();
+    let e = out.entry(device_id.to_string()).or_insert(0);
+    *e += 1;
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderRecord {
+    pub folder_id: String,
+    pub label: String,
+    pub local_path: String,
+    pub enabled: bool,
+    pub sync_mode: String, // send_receive | send_only | receive_only
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub identity_pub_b64: String,
+    pub paired_at: i64,
+    pub last_seen: i64,
+    pub last_addr: Option<String>,
+    pub allowed_folders: Vec<String>, // empty = all enabled folders
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPair {
+    pub device_id: String,
+    pub device_name: String,
+    pub identity_pub_b64: String,
+    pub sas_code: String,
+    pub remote_addr: String,
+    pub seen_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub folder_id: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub mode: u32,
+    pub deleted: bool,
+    pub file_hash: String,
+    pub chunks: Vec<ChunkMeta>,
+    pub version: VersionVector,
+    pub modified_by: String,
+    pub updated_at: i64,
+}
+
+impl FileRecord {
+    pub fn to_wire(&self) -> FileEntryWire {
+        FileEntryWire {
+            rel_path: self.rel_path.clone(),
+            size: self.size,
+            mtime_ms: self.mtime_ms,
+            mode: self.mode,
+            deleted: self.deleted,
+            file_hash: self.file_hash.clone(),
+            chunks: self.chunks.clone(),
+            version: self.version.clone(),
+            modified_by: self.modified_by.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncEvent {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub folder_id: String,
+    pub peer_id: String,
+    pub message: String,
+}
+
+#[derive(Clone)]
+pub struct StateDb {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl StateDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open sqlite db at {}", path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS folders (
+                folder_id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                sync_mode TEXT NOT NULL DEFAULT 'send_receive'
+            );
+
+            CREATE TABLE IF NOT EXISTS trusted_peers (
+                device_id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                identity_pub_b64 TEXT NOT NULL,
+                paired_at INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                last_addr TEXT,
+                allowed_folders_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_pairs (
+                device_id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                identity_pub_b64 TEXT NOT NULL,
+                sas_code TEXT NOT NULL,
+                remote_addr TEXT NOT NULL,
+                seen_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS files (
+                folder_id TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mtime_ms INTEGER NOT NULL,
+                mode INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                file_hash TEXT NOT NULL,
+                chunks_json TEXT NOT NULL,
+                version_json TEXT NOT NULL,
+                modified_by TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (folder_id, rel_path)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
+            CREATE INDEX IF NOT EXISTS idx_files_hash ON files(file_hash);
+
+            CREATE TABLE IF NOT EXISTS sync_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                folder_id TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                message TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn upsert_folder(
+        &self,
+        folder_id: &str,
+        label: &str,
+        local_path: &str,
+        enabled: bool,
+        sync_mode: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO folders (folder_id, label, local_path, enabled, sync_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(folder_id) DO UPDATE SET
+               label = excluded.label,
+               local_path = excluded.local_path,
+               enabled = excluded.enabled,
+               sync_mode = excluded.sync_mode",
+            params![folder_id, label, local_path, enabled as i32, sync_mode],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_folder_enabled(&self, folder_id: &str, enabled: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE folders SET enabled = ?1 WHERE folder_id = ?2",
+            params![enabled as i32, folder_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn remove_folder(&self, folder_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM files WHERE folder_id = ?1", params![folder_id])?;
+        let rows = conn.execute(
+            "DELETE FROM folders WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<FolderRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT f.folder_id, f.label, f.local_path, f.enabled, f.sync_mode,
+                    COUNT(CASE WHEN fi.deleted = 0 AND fi.file_hash != '__dir__' THEN 1 END) AS fcount,
+                    COALESCE(SUM(CASE WHEN fi.deleted = 0 AND fi.file_hash != '__dir__' THEN fi.size ELSE 0 END), 0) AS tbytes
+             FROM folders f
+             LEFT JOIN files fi ON f.folder_id = fi.folder_id
+             GROUP BY f.folder_id
+             ORDER BY f.folder_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FolderRecord {
+                folder_id: row.get(0)?,
+                label: row.get(1)?,
+                local_path: row.get(2)?,
+                enabled: row.get::<_, i32>(3)? != 0,
+                sync_mode: row.get(4)?,
+                file_count: row.get::<_, i64>(5)? as usize,
+                total_bytes: row.get::<_, i64>(6)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_folder(&self, folder_id: &str) -> Result<Option<FolderRecord>> {
+        let all = self.list_folders()?;
+        Ok(all.into_iter().find(|f| f.folder_id == folder_id))
+    }
+
+    pub fn upsert_trusted_peer(&self, peer: &TrustedPeer) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let folders_json = serde_json::to_string(&peer.allowed_folders)?;
+        conn.execute(
+            "INSERT INTO trusted_peers (device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(device_id) DO UPDATE SET
+               device_name = excluded.device_name,
+               identity_pub_b64 = excluded.identity_pub_b64,
+               last_seen = excluded.last_seen,
+               last_addr = COALESCE(excluded.last_addr, trusted_peers.last_addr),
+               allowed_folders_json = excluded.allowed_folders_json",
+            params![
+                peer.device_id,
+                peer.device_name,
+                peer.identity_pub_b64,
+                peer.paired_at,
+                peer.last_seen,
+                peer.last_addr,
+                folders_json
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM pending_pairs WHERE device_id = ?1",
+            params![peer.device_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_trusted_peer(&self, device_id: &str) -> Result<Option<TrustedPeer>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json
+             FROM trusted_peers WHERE device_id = ?1",
+            params![device_id],
+            |row| {
+                let af_json: String = row.get(6)?;
+                let allowed_folders = serde_json::from_str(&af_json).unwrap_or_default();
+                Ok(TrustedPeer {
+                    device_id: row.get(0)?,
+                    device_name: row.get(1)?,
+                    identity_pub_b64: row.get(2)?,
+                    paired_at: row.get(3)?,
+                    last_seen: row.get(4)?,
+                    last_addr: row.get(5)?,
+                    allowed_folders,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_trusted_peers(&self) -> Result<Vec<TrustedPeer>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json
+             FROM trusted_peers ORDER BY device_name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let af_json: String = row.get(6)?;
+            let allowed_folders = serde_json::from_str(&af_json).unwrap_or_default();
+            Ok(TrustedPeer {
+                device_id: row.get(0)?,
+                device_name: row.get(1)?,
+                identity_pub_b64: row.get(2)?,
+                paired_at: row.get(3)?,
+                last_seen: row.get(4)?,
+                last_addr: row.get(5)?,
+                allowed_folders,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_trusted_peer(&self, device_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "DELETE FROM trusted_peers WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn update_peer_allowed_folders(
+        &self,
+        device_id: &str,
+        allowed_folders: &[String],
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(allowed_folders)?;
+        let rows = conn.execute(
+            "UPDATE trusted_peers SET allowed_folders_json = ?1 WHERE device_id = ?2",
+            params![json, device_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn record_pending_pair(&self, p: &PendingPair) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pending_pairs (device_id, device_name, identity_pub_b64, sas_code, remote_addr, seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(device_id) DO UPDATE SET
+               device_name = excluded.device_name,
+               identity_pub_b64 = excluded.identity_pub_b64,
+               sas_code = excluded.sas_code,
+               remote_addr = excluded.remote_addr,
+               seen_at = excluded.seen_at",
+            params![
+                p.device_id,
+                p.device_name,
+                p.identity_pub_b64,
+                p.sas_code,
+                p.remote_addr,
+                p.seen_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_pairs(&self) -> Result<Vec<PendingPair>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT device_id, device_name, identity_pub_b64, sas_code, remote_addr, seen_at
+             FROM pending_pairs ORDER BY seen_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PendingPair {
+                device_id: row.get(0)?,
+                device_name: row.get(1)?,
+                identity_pub_b64: row.get(2)?,
+                sas_code: row.get(3)?,
+                remote_addr: row.get(4)?,
+                seen_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn approve_pending_pair(&self, device_id: &str) -> Result<Option<TrustedPeer>> {
+        let pending = self
+            .list_pending_pairs()?
+            .into_iter()
+            .find(|p| p.device_id == device_id);
+        let Some(p) = pending else {
+            return Ok(None);
+        };
+        let now = now_ms();
+        let tp = TrustedPeer {
+            device_id: p.device_id,
+            device_name: p.device_name,
+            identity_pub_b64: p.identity_pub_b64,
+            paired_at: now,
+            last_seen: now,
+            last_addr: Some(p.remote_addr),
+            allowed_folders: Vec::new(),
+        };
+        self.upsert_trusted_peer(&tp)?;
+        Ok(Some(tp))
+    }
+
+    pub fn reject_pending_pair(&self, device_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "DELETE FROM pending_pairs WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn upsert_file(&self, f: &FileRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let chunks_json = serde_json::to_string(&f.chunks)?;
+        let version_json = serde_json::to_string(&f.version)?;
+        conn.execute(
+            "INSERT INTO files (folder_id, rel_path, size, mtime_ms, mode, deleted, file_hash, chunks_json, version_json, modified_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(folder_id, rel_path) DO UPDATE SET
+               size = excluded.size,
+               mtime_ms = excluded.mtime_ms,
+               mode = excluded.mode,
+               deleted = excluded.deleted,
+               file_hash = excluded.file_hash,
+               chunks_json = excluded.chunks_json,
+               version_json = excluded.version_json,
+               modified_by = excluded.modified_by,
+               updated_at = excluded.updated_at",
+            params![
+                f.folder_id,
+                f.rel_path,
+                f.size as i64,
+                f.mtime_ms,
+                f.mode as i64,
+                f.deleted as i32,
+                f.file_hash,
+                chunks_json,
+                version_json,
+                f.modified_by,
+                f.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_files(&self, folder_id: &str) -> Result<Vec<FileRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, rel_path, size, mtime_ms, mode, deleted, file_hash, chunks_json, version_json, modified_by, updated_at
+             FROM files WHERE folder_id = ?1 ORDER BY rel_path",
+        )?;
+        let rows = stmt.query_map(params![folder_id], |row| {
+            let chunks_json: String = row.get(7)?;
+            let version_json: String = row.get(8)?;
+            Ok(FileRecord {
+                folder_id: row.get(0)?,
+                rel_path: row.get(1)?,
+                size: row.get::<_, i64>(2)? as u64,
+                mtime_ms: row.get(3)?,
+                mode: row.get::<_, i64>(4)? as u32,
+                deleted: row.get::<_, i32>(5)? != 0,
+                file_hash: row.get(6)?,
+                chunks: serde_json::from_str(&chunks_json).unwrap_or_default(),
+                version: serde_json::from_str(&version_json).unwrap_or_else(|_| BTreeMap::new()),
+                modified_by: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_file(&self, folder_id: &str, rel_path: &str) -> Result<Option<FileRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT folder_id, rel_path, size, mtime_ms, mode, deleted, file_hash, chunks_json, version_json, modified_by, updated_at
+             FROM files WHERE folder_id = ?1 AND rel_path = ?2",
+            params![folder_id, rel_path],
+            |row| {
+                let chunks_json: String = row.get(7)?;
+                let version_json: String = row.get(8)?;
+                Ok(FileRecord {
+                    folder_id: row.get(0)?,
+                    rel_path: row.get(1)?,
+                    size: row.get::<_, i64>(2)? as u64,
+                    mtime_ms: row.get(3)?,
+                    mode: row.get::<_, i64>(4)? as u32,
+                    deleted: row.get::<_, i32>(5)? != 0,
+                    file_hash: row.get(6)?,
+                    chunks: serde_json::from_str(&chunks_json).unwrap_or_default(),
+                    version: serde_json::from_str(&version_json).unwrap_or_default(),
+                    modified_by: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn log_event(&self, kind: &str, folder_id: &str, peer_id: &str, message: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sync_events (ts, kind, folder_id, peer_id, message) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now_ms(), kind, folder_id, peer_id, message],
+        )?;
+        // Keep last 500 events
+        conn.execute(
+            "DELETE FROM sync_events WHERE id NOT IN (SELECT id FROM sync_events ORDER BY id DESC LIMIT 500)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_events(&self, limit: usize) -> Result<Vec<SyncEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, kind, folder_id, peer_id, message FROM sync_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(SyncEvent {
+                id: row.get(0)?,
+                ts: row.get(1)?,
+                kind: row.get(2)?,
+                folder_id: row.get(3)?,
+                peer_id: row.get(4)?,
+                message: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_vector_ordering() {
+        let mut a = VersionVector::new();
+        a.insert("pc".into(), 2);
+        a.insert("phone".into(), 1);
+
+        let mut b = VersionVector::new();
+        b.insert("pc".into(), 2);
+        b.insert("phone".into(), 2);
+
+        assert_eq!(compare_vv(&a, &b), VvOrdering::RemoteDominates);
+        assert_eq!(compare_vv(&b, &a), VvOrdering::LocalDominates);
+
+        let mut c = VersionVector::new();
+        c.insert("pc".into(), 3);
+        c.insert("phone".into(), 1);
+        assert_eq!(compare_vv(&b, &c), VvOrdering::Concurrent);
+
+        let m = merge_vv(&b, &c);
+        assert_eq!(m.get("pc"), Some(&3));
+        assert_eq!(m.get("phone"), Some(&2));
+    }
+}

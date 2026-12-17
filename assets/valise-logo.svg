@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512">
+  <defs>
+    <linearGradient id="gold2" gradientUnits="userSpaceOnUse" x1="22" y1="20" x2="86" y2="88">
+      <stop offset="0%" stop-color="#DFC28C"/>
+      <stop offset="50%" stop-color="#C5A164"/>
+      <stop offset="100%" stop-color="#A88246"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="108" height="108" rx="24" fill="#08080A"/>
+  <!-- Architectural chamfered vault-case outer contour -->
+  <path d="M35,23 H73 L85,35 V73 L73,85 H35 L23,73 V35 Z"
+        fill="none" stroke="url(#gold2)" stroke-width="4.4" stroke-linejoin="round"/>
+  <!-- Precision V-clasp monogram -->
+  <path d="M37,39 L54,71 L71,39"
+        fill="none" stroke="url(#gold2)" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Two stepped solid gold vault bars (Media Hub sibling cue) -->
+  <rect x="44.5" y="37" width="19" height="4.2" rx="1.2" fill="#DFC28C"/>
+  <rect x="48.5" y="45.5" width="11" height="4.2" rx="1.2" fill="url(#gold2)"/>
+</svg>

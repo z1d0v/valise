@@ -1,0 +1,1350 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Valise
+
+ApplicationWindow {
+    id: root
+    visible: true
+    width: 1120
+    height: 720
+    minimumWidth: 820
+    minimumHeight: 540
+    title: "Valise"
+    color: Theme.background
+
+    // 0 = Files, 1 = Sync, 2 = Pairing
+    property int currentTab: 0
+    property bool showManualIp: false
+    property bool showNewFolderBar: false
+    property string previewImageRel: ""
+    property string previewImageName: ""
+
+    function isImageExt(ext) {
+        return ["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp"].indexOf((ext || "").toLowerCase()) >= 0;
+    }
+
+    function isTrusted(devId) {
+        for (let i = 0; i < Daemon.trustedPeers.length; i++) {
+            if (Daemon.trustedPeers[i].device_id === devId) return true;
+        }
+        return false;
+    }
+
+    function findDiscovered(devId) {
+        for (let i = 0; i < Daemon.discoveredPeers.length; i++) {
+            if (Daemon.discoveredPeers[i].device_id === devId) return Daemon.discoveredPeers[i];
+        }
+        return null;
+    }
+
+    function unpairedDiscoveredPeers() {
+        const trustedCount = Daemon.trustedPeers.length;
+        let out = [];
+        for (let i = 0; i < Daemon.discoveredPeers.length; i++) {
+            const p = Daemon.discoveredPeers[i];
+            if (trustedCount === 0 || !isTrusted(p.device_id)) out.push(p);
+        }
+        return out;
+    }
+
+    function fileIconGlyph(isDir, ext) {
+        if (isDir) return "▣";
+        if (["png", "jpg", "jpeg", "webp", "gif", "svg", "heic"].indexOf(ext) >= 0) return "◫";
+        if (["mp4", "mkv", "mov", "webm"].indexOf(ext) >= 0) return "▶";
+        if (["mp3", "flac", "wav", "ogg", "m4a"].indexOf(ext) >= 0) return "♪";
+        if (["pdf"].indexOf(ext) >= 0) return "▤";
+        if (["zip", "tar", "gz", "7z", "zst"].indexOf(ext) >= 0) return "◰";
+        return "▫";
+    }
+
+    function fileIconColor(isDir, ext) {
+        if (isDir) return Theme.accent;
+        if (["png", "jpg", "jpeg", "webp", "gif", "svg"].indexOf(ext) >= 0) return Theme.success;
+        if (["pdf"].indexOf(ext) >= 0) return Theme.danger;
+        if (["mp4", "mkv", "mov", "webm", "mp3", "flac"].indexOf(ext) >= 0) return Theme.warning;
+        return Theme.muted;
+    }
+
+    function totalVaultFiles() {
+        let n = 0;
+        for (let i = 0; i < Daemon.folders.length; i++) n += (Daemon.folders[i].file_count || 0);
+        return n;
+    }
+
+    function totalVaultBytes() {
+        let b = 0;
+        for (let i = 0; i < Daemon.folders.length; i++) b += (Daemon.folders[i].total_bytes || 0);
+        return b;
+    }
+
+    component ActionBtn: Button {
+        property bool primary: false
+        property bool subtle: false
+        property bool positive: false
+        property bool danger: false
+        implicitHeight: 32
+        leftPadding: 12
+        rightPadding: 12
+        hoverEnabled: true
+        font.pixelSize: 13
+        font.weight: primary || positive ? Font.DemiBold : Font.Medium
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.NoButton
+            cursorShape: Qt.PointingHandCursor
+        }
+        contentItem: Text {
+            text: parent.text
+            font: parent.font
+            color: parent.primary || parent.positive
+                   ? Theme.background
+                   : (parent.danger ? Theme.danger : Theme.foreground)
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            radius: 8
+            color: parent.primary
+                   ? (parent.hovered ? Qt.lighter(Theme.accent, 1.08) : Theme.accent)
+                   : parent.positive
+                     ? (parent.hovered ? Qt.lighter(Theme.success, 1.08) : Theme.success)
+                     : parent.subtle
+                       ? (parent.hovered ? Theme.surfaceAlt : "transparent")
+                       : (parent.hovered ? Theme.surfaceAlt : Theme.surface)
+            border.width: (parent.primary || parent.positive || parent.subtle) ? 0 : 1
+            border.color: parent.danger ? Theme.danger : Theme.border
+        }
+    }
+
+    component CleanCard: Rectangle {
+        color: Theme.surface
+        radius: 12
+        border.width: 1
+        border.color: Theme.border
+    }
+
+    RowLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // === MINIMAL PROTON-DRIVE STYLE SIDEBAR (3 TABS ONLY) ===
+        Rectangle {
+            Layout.preferredWidth: 210
+            Layout.fillHeight: true
+            color: Theme.surface
+
+            Rectangle {
+                anchors.right: parent.right
+                width: 1
+                height: parent.height
+                color: Theme.border
+            }
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 16
+                spacing: 4
+
+                // Brand: Vault Monogram Logo #2 + wide-tracked VALISE wordmark
+                RowLayout {
+                    spacing: 10
+                    Layout.leftMargin: 6
+                    Layout.topMargin: 4
+                    Layout.bottomMargin: 18
+                    Image {
+                        source: "qrc:/qt/qml/Valise/qml/valise-logo.svg"
+                        sourceSize.width: 30
+                        sourceSize.height: 30
+                        width: 30
+                        height: 30
+                        smooth: true
+                    }
+                    Text {
+                        text: "V A L I S E"
+                        color: Theme.accent
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                    }
+                }
+
+                // Primary 3 Navigation Items: Files, Sync, Pairing
+                Repeater {
+                    model: [
+                        { label: "Files", icon: "▣" },
+                        { label: "Sync", icon: "↻" },
+                        { label: "Pairing", icon: "◎" }
+                    ]
+                    delegate: Rectangle {
+                        required property int index
+                        required property var modelData
+                        Layout.fillWidth: true
+                        height: 38
+                        radius: 9
+                        color: root.currentTab === index
+                               ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
+                               : (navHover.containsMouse ? Theme.surfaceAlt : "transparent")
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            spacing: 10
+                            Text {
+                                text: modelData.icon
+                                color: root.currentTab === index ? Theme.accent : Theme.muted
+                                font.pixelSize: 14
+                            }
+                            Text {
+                                text: modelData.label
+                                color: root.currentTab === index ? Theme.foreground : Theme.muted
+                                font.pixelSize: 14
+                                font.weight: root.currentTab === index ? Font.DemiBold : Font.Normal
+                                Layout.fillWidth: true
+                            }
+                            // Quiet notification dot for pending pairing or conflicts
+                            Rectangle {
+                                visible: (index === 2 && Daemon.pendingPairs.length > 0)
+                                         || (index === 1 && Daemon.conflicts.length > 0)
+                                width: 8
+                                height: 8
+                                radius: 4
+                                color: Theme.warning
+                            }
+                        }
+                        MouseArea {
+                            id: navHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                root.currentTab = index;
+                                if (index === 0) Daemon.refreshFiles();
+                            }
+                        }
+                    }
+                }
+
+                Item { Layout.fillHeight: true }
+
+                // Subtle bottom storage + device footer
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 8
+                    Layout.rightMargin: 8
+                    Layout.bottomMargin: 4
+                    spacing: 4
+
+                    RowLayout {
+                        spacing: 6
+                        Rectangle {
+                            width: 7
+                            height: 7
+                            radius: 4
+                            color: Daemon.connected
+                                   ? (Daemon.progress.active ? Theme.accent : Theme.success)
+                                   : Theme.danger
+                        }
+                        Text {
+                            text: !Daemon.connected
+                                  ? "Starting..."
+                                  : (Daemon.progress.active ? "Syncing..." : Daemon.deviceName)
+                            color: Theme.muted
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                    }
+                    Text {
+                        text: root.totalVaultFiles() + " files • " + Daemon.formatBytes(root.totalVaultBytes())
+                        color: Theme.muted
+                        font.pixelSize: 11
+                        opacity: 0.75
+                    }
+                }
+            }
+        }
+
+        // === MAIN VIEWPORT ===
+        StackLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            currentIndex: root.currentTab
+
+            // =================================================================
+            // TAB 0: FILES (PROTON DRIVE CLEAN FILE & FOLDER BROWSER)
+            // =================================================================
+            ColumnLayout {
+                spacing: 0
+
+                // Slim Toolbar: Breadcrumbs + Compact Search + Small "+ Folder" & "+ Files" buttons
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 60
+                    color: Theme.background
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: Theme.border
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 28
+                        anchors.rightMargin: 28
+                        spacing: 10
+
+                        // Back button when inside subfolder
+                        ActionBtn {
+                            visible: Daemon.currentPath.length > 0
+                            subtle: true
+                            text: "←"
+                            implicitWidth: 32
+                            onClicked: Daemon.navigateUp()
+                        }
+
+                        // Clickable Breadcrumb Trail
+                        RowLayout {
+                            spacing: 6
+                            Text {
+                                text: "My Files"
+                                color: Daemon.currentPath.length === 0 ? Theme.foreground : Theme.muted
+                                font.pixelSize: 16
+                                font.weight: Font.DemiBold
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: Daemon.browsePath("")
+                                }
+                            }
+                            Repeater {
+                                model: Daemon.currentPath.length > 0 ? Daemon.currentPath.split("/") : []
+                                delegate: RowLayout {
+                                    required property int index
+                                    required property string modelData
+                                    spacing: 6
+                                    Text { text: "›"; color: Theme.muted; font.pixelSize: 15 }
+                                    Text {
+                                        property bool isLast: index === (Daemon.currentPath.split("/").length - 1)
+                                        text: modelData
+                                        color: isLast ? Theme.foreground : Theme.muted
+                                        font.pixelSize: 15
+                                        font.weight: isLast ? Font.DemiBold : Font.Normal
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                const parts = Daemon.currentPath.split("/");
+                                                Daemon.browsePath(parts.slice(0, index + 1).join("/"));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        // Compact Search Input
+                        TextField {
+                            Layout.preferredWidth: 200
+                            implicitHeight: 32
+                            placeholderText: "Search files..."
+                            text: Daemon.searchQuery
+                            onTextChanged: Daemon.setSearchQuery(text)
+                            color: Theme.foreground
+                            placeholderTextColor: Theme.muted
+                            font.pixelSize: 13
+                            leftPadding: 11
+                            rightPadding: 11
+                            background: Rectangle {
+                                radius: 8
+                                color: Theme.surface
+                                border.width: 1
+                                border.color: parent.activeFocus ? Theme.accent : Theme.border
+                            }
+                        }
+
+                        // Compact Proton-style toolbar buttons: New folder, + Folder, + Files
+                        ActionBtn {
+                            subtle: true
+                            text: "New folder"
+                            onClicked: {
+                                root.showNewFolderBar = !root.showNewFolderBar;
+                                if (root.showNewFolderBar) {
+                                    inlineFolderName.text = "";
+                                    inlineFolderName.forceActiveFocus();
+                                }
+                            }
+                        }
+
+                        ActionBtn {
+                            text: "+ Folder"
+                            onClicked: Daemon.pickAndImportFolder()
+                        }
+
+                        ActionBtn {
+                            text: "+ Files"
+                            primary: true
+                            onClicked: Daemon.pickAndImportFiles()
+                        }
+                    }
+                }
+
+                // Crisp inline New Folder bar (zero popup/overlay focus bugs!)
+                Rectangle {
+                    visible: root.showNewFolderBar
+                    Layout.fillWidth: true
+                    height: 50
+                    color: Theme.surface
+                    Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 28
+                        anchors.rightMargin: 28
+                        spacing: 10
+                        Text { text: "New folder:"; color: Theme.muted; font.pixelSize: 13 }
+                        TextField {
+                            id: inlineFolderName
+                            Layout.preferredWidth: 260
+                            implicitHeight: 32
+                            placeholderText: "Enter folder name..."
+                            color: Theme.foreground
+                            placeholderTextColor: Theme.muted
+                            font.pixelSize: 13
+                            leftPadding: 10
+                            rightPadding: 10
+                            background: Rectangle {
+                                radius: 8
+                                color: Theme.background
+                                border.width: 1
+                                border.color: parent.activeFocus ? Theme.accent : Theme.border
+                            }
+                            Keys.onEscapePressed: root.showNewFolderBar = false
+                            onAccepted: {
+                                if (text.trim()) {
+                                    Daemon.createFolder(text.trim());
+                                    text = "";
+                                    root.showNewFolderBar = false;
+                                }
+                            }
+                        }
+                        ActionBtn {
+                            text: "Create"
+                            primary: true
+                            onClicked: {
+                                if (inlineFolderName.text.trim()) {
+                                    Daemon.createFolder(inlineFolderName.text.trim());
+                                    inlineFolderName.text = "";
+                                    root.showNewFolderBar = false;
+                                }
+                            }
+                        }
+                        ActionBtn {
+                            subtle: true
+                            text: "Cancel"
+                            onClicked: root.showNewFolderBar = false
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+
+                // Subtle Column Headers (Proton Drive table aesthetic)
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 36
+                    color: Theme.background
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: Theme.border
+                        opacity: 0.65
+                    }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 32
+                        anchors.rightMargin: 32
+                        Text { text: "Name"; color: Theme.muted; font.pixelSize: 11; font.weight: Font.Medium; Layout.fillWidth: true }
+                        Text { text: "Modified"; color: Theme.muted; font.pixelSize: 11; font.weight: Font.Medium; Layout.preferredWidth: 130 }
+                        Text { text: "Size"; color: Theme.muted; font.pixelSize: 11; font.weight: Font.Medium; Layout.preferredWidth: 90 }
+                        Item { Layout.preferredWidth: 72 }
+                    }
+                }
+
+                // File & Folder List (Direct, Clean, Airy)
+                ListView {
+                    id: fileList
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    model: Daemon.fileEntries
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    // Drag-and-drop files or folders straight into Valise!
+                    DropArea {
+                        id: fileDropArea
+                        anchors.fill: parent
+                        onDropped: function(drop) {
+                            if (drop.hasUrls) {
+                                Daemon.importUrls(drop.urls);
+                            }
+                        }
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.margins: 14
+                            radius: 12
+                            visible: fileDropArea.containsDrag
+                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
+                            border.width: 2
+                            border.color: Theme.accent
+                            Text {
+                                anchors.centerIn: parent
+                                text: "Drop files or folders to add to Valise"
+                                color: Theme.accent
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                    }
+
+                    // Clean Empty State
+                    ColumnLayout {
+                        visible: fileList.count === 0
+                        anchors.centerIn: parent
+                        spacing: 10
+                        Text {
+                            text: Daemon.searchQuery.length > 0 ? "No matching files" : "Your private drive is ready"
+                            color: Theme.foreground
+                            font.pixelSize: 16
+                            font.weight: Font.DemiBold
+                            Layout.alignment: Qt.AlignHCenter
+                        }
+                        Text {
+                            text: Daemon.searchQuery.length > 0
+                                  ? "Try a different search term."
+                                  : "Drag & drop files here, or include files and folders to sync privately."
+                            color: Theme.muted
+                            font.pixelSize: 13
+                            Layout.alignment: Qt.AlignHCenter
+                        }
+                        RowLayout {
+                            visible: Daemon.searchQuery.length === 0
+                            Layout.alignment: Qt.AlignHCenter
+                            Layout.topMargin: 6
+                            spacing: 10
+                            ActionBtn { text: "+ Include Folder"; onClicked: Daemon.pickAndImportFolder() }
+                            ActionBtn { text: "+ Include Files"; primary: true; onClicked: Daemon.pickAndImportFiles() }
+                        }
+                    }
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: fileList.width
+                        height: 48
+                        color: rowArea.containsMouse ? Theme.surfaceAlt : "transparent"
+
+                        Rectangle {
+                            anchors.bottom: parent.bottom
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: 28
+                            anchors.rightMargin: 28
+                            height: 1
+                            color: Theme.border
+                            opacity: 0.35
+                        }
+
+                        MouseArea {
+                            id: rowArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (modelData.is_dir) Daemon.browsePath(modelData.rel_path);
+                                else if (root.isImageExt(modelData.ext)) {
+                                    root.previewImageRel = modelData.rel_path;
+                                    root.previewImageName = modelData.name;
+                                }
+                            }
+                            onDoubleClicked: {
+                                if (modelData.is_dir) Daemon.browsePath(modelData.rel_path);
+                                else if (root.isImageExt(modelData.ext)) {
+                                    root.previewImageRel = modelData.rel_path;
+                                    root.previewImageName = modelData.name;
+                                } else {
+                                    Daemon.openDriveItem(modelData.rel_path);
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 32
+                            anchors.rightMargin: 32
+                            spacing: 12
+
+                            // Clean Tinted Icon Tile
+                            Rectangle {
+                                width: 30
+                                height: 30
+                                radius: 7
+                                color: Qt.rgba(
+                                    root.fileIconColor(modelData.is_dir, modelData.ext).r,
+                                    root.fileIconColor(modelData.is_dir, modelData.ext).g,
+                                    root.fileIconColor(modelData.is_dir, modelData.ext).b,
+                                    0.14
+                                )
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: root.fileIconGlyph(modelData.is_dir, modelData.ext)
+                                    color: root.fileIconColor(modelData.is_dir, modelData.ext)
+                                    font.pixelSize: 14
+                                }
+                            }
+
+                            // Name
+                            Text {
+                                text: modelData.name
+                                color: Theme.foreground
+                                font.pixelSize: 14
+                                font.weight: modelData.is_dir ? Font.Medium : Font.Normal
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+
+                            // Modified Date
+                            Text {
+                                text: Daemon.formatDate(modelData.mtime_ms)
+                                color: Theme.muted
+                                font.pixelSize: 13
+                                Layout.preferredWidth: 130
+                            }
+
+                            // Size or Item Count
+                            Text {
+                                text: modelData.is_dir
+                                      ? (modelData.item_count + (modelData.item_count === 1 ? " item" : " items"))
+                                      : Daemon.formatBytes(modelData.size)
+                                color: Theme.muted
+                                font.pixelSize: 13
+                                Layout.preferredWidth: 90
+                            }
+
+                            // Hover-only subtle actions (keeps table razor-clean!)
+                            RowLayout {
+                                Layout.preferredWidth: 72
+                                spacing: 4
+                                opacity: rowArea.containsMouse ? 1.0 : 0.0
+                                Behavior on opacity { NumberAnimation { duration: 110 } }
+
+                                ActionBtn {
+                                    subtle: true
+                                    text: "↗"
+                                    implicitWidth: 32
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Open"
+                                    onClicked: Daemon.openDriveItem(modelData.rel_path)
+                                }
+                                ActionBtn {
+                                    subtle: true
+                                    danger: true
+                                    text: "×"
+                                    implicitWidth: 32
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Move to Trash"
+                                    onClicked: Daemon.deleteFile(modelData.rel_path)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // TAB 1: SYNC (CALM STATUS HUB + PROGRESS + CONFLICTS/TRASH ONLY WHEN NEEDED)
+            // =================================================================
+            ScrollView {
+                id: syncScroll
+                clip: true
+                contentWidth: availableWidth
+                ColumnLayout {
+                    width: syncScroll.availableWidth
+                    spacing: 16
+
+                    // Header
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 60
+                        color: Theme.background
+                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 28
+                            anchors.rightMargin: 28
+                            Text { text: "Sync"; color: Theme.foreground; font.pixelSize: 16; font.weight: Font.DemiBold }
+                            Item { Layout.fillWidth: true }
+                            ActionBtn { text: "Open Drive Folder"; onClicked: Daemon.openLocalPath(Daemon.vaultRoot) }
+                            ActionBtn { text: "Sync Now"; primary: true; onClicked: Daemon.syncNow() }
+                        }
+                    }
+
+                    // Main Sync Status Card
+                    CleanCard {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        implicitHeight: syncCol.implicitHeight + 36
+                        ColumnLayout {
+                            id: syncCol
+                            anchors.fill: parent
+                            anchors.margins: 18
+                            spacing: 10
+                            RowLayout {
+                                spacing: 10
+                                Rectangle {
+                                    width: 10
+                                    height: 10
+                                    radius: 5
+                                    color: Daemon.progress.active ? Theme.accent : (Daemon.connected ? Theme.success : Theme.danger)
+                                }
+                                Text {
+                                    text: Daemon.progress.active
+                                          ? ((Daemon.progress.phase === "pushing" ? "Sending " : "Downloading ") + (Daemon.progress.current_file || "files"))
+                                          : (Daemon.trustedPeers.length > 0 ? "Up to date" : "Ready — pair a device to begin syncing")
+                                    color: Theme.foreground
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold
+                                    Layout.fillWidth: true
+                                }
+                                Text {
+                                    visible: !!Daemon.progress.active
+                                    text: Daemon.formatBytes(Daemon.progress.speed_bps || 0) + "/s"
+                                    color: Theme.accent
+                                    font.family: "monospace"
+                                    font.pixelSize: 12
+                                }
+                            }
+                            Rectangle {
+                                visible: !!Daemon.progress.active
+                                Layout.fillWidth: true
+                                height: 5
+                                radius: 3
+                                color: Theme.background
+                                Rectangle {
+                                    height: parent.height
+                                    radius: 3
+                                    color: Theme.accent
+                                    width: Daemon.progress.bytes_total > 0
+                                           ? parent.width * Math.min(1.0, (Daemon.progress.bytes_done || 0) / Daemon.progress.bytes_total)
+                                           : parent.width * 0.4
+                                }
+                            }
+                            Text {
+                                text: root.totalVaultFiles() + " files (" + Daemon.formatBytes(root.totalVaultBytes()) + ")  •  "
+                                      + Daemon.trustedPeers.length + " paired " + (Daemon.trustedPeers.length === 1 ? "device" : "devices")
+                                      + "  •  Local folder: " + Daemon.vaultRoot
+                                color: Theme.muted
+                                font.pixelSize: 13
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
+
+                    // Conflicts Card (Only shown when conflicts exist!)
+                    CleanCard {
+                        visible: Daemon.conflicts.length > 0
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        border.color: Theme.warning
+                        implicitHeight: cCol.implicitHeight + 32
+                        ColumnLayout {
+                            id: cCol
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+                            Text { text: "Needs Attention (" + Daemon.conflicts.length + " conflict)"; color: Theme.warning; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Repeater {
+                                model: Daemon.conflicts
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+                                        Text { text: modelData.canonical_rel_path; color: Theme.foreground; font.pixelSize: 13 }
+                                        Text { text: modelData.conflict_rel_path; color: Theme.muted; font.pixelSize: 11 }
+                                    }
+                                    ActionBtn { text: "Keep Main"; onClicked: Daemon.resolveConflict(modelData.folder_id, modelData.conflict_rel_path, "keep_canonical") }
+                                    ActionBtn { text: "Keep Copy"; positive: true; onClicked: Daemon.resolveConflict(modelData.folder_id, modelData.conflict_rel_path, "keep_conflict") }
+                                }
+                            }
+                        }
+                    }
+
+                    // Recently Deleted Trash Card (Only shown when trash has items!)
+                    CleanCard {
+                        visible: Daemon.trash.length > 0
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        implicitHeight: tCol.implicitHeight + 32
+                        ColumnLayout {
+                            id: tCol
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 8
+                            Text { text: "Recently Deleted (" + Daemon.trash.length + ")"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Repeater {
+                                model: Daemon.trash.slice(0, 8)
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Text { text: modelData.original_rel_path; color: Theme.foreground; font.pixelSize: 13; elide: Text.ElideMiddle; Layout.fillWidth: true }
+                                    Text { text: Daemon.formatBytes(modelData.size); color: Theme.muted; font.pixelSize: 12 }
+                                    ActionBtn { text: "Restore"; onClicked: Daemon.restoreTrash(modelData.folder_id, modelData.trash_id) }
+                                }
+                            }
+                        }
+                    }
+
+                    // Quiet Recent Activity
+                    CleanCard {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        implicitHeight: evCol.implicitHeight + 32
+                        ColumnLayout {
+                            id: evCol
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 8
+                            Text { text: "Recent Activity"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Text { visible: Daemon.events.length === 0; text: "No sync activity yet."; color: Theme.muted; font.pixelSize: 13 }
+                            Repeater {
+                                model: Daemon.events.slice(0, 12)
+                                delegate: Text {
+                                    required property var modelData
+                                    text: modelData.message || ""
+                                    color: Theme.muted
+                                    font.pixelSize: 13
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                            }
+                        }
+                    }
+
+                    Item { height: 24 }
+                }
+            }
+
+            // =================================================================
+            // TAB 2: PAIRING (UNIFIED HOME WI-FI + DIRECT CONNECT — ZERO HASSLE)
+            // =================================================================
+            ScrollView {
+                id: pairingScroll
+                clip: true
+                contentWidth: availableWidth
+                ColumnLayout {
+                    width: pairingScroll.availableWidth
+                    spacing: 16
+
+                    // Header
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 60
+                        color: Theme.background
+                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 28
+                            anchors.rightMargin: 28
+                            Text { text: "Pairing"; color: Theme.foreground; font.pixelSize: 16; font.weight: Font.DemiBold }
+                            Item { Layout.fillWidth: true }
+                            Text {
+                                text: Daemon.localIps.length ? Daemon.localIps[0] : ""
+                                color: Theme.muted
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                            }
+                        }
+                    }
+
+                    // 1-Tap Incoming Pairing Approval Banner (appears automatically — urgent top banner)
+                    Repeater {
+                        model: Daemon.pendingPairs
+                        delegate: CleanCard {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 28
+                            Layout.rightMargin: 28
+                            border.color: Theme.accent
+                            Layout.preferredHeight: 74
+                            implicitHeight: 74
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.margins: 16
+                                spacing: 14
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+                                    Text { text: "Allow " + modelData.device_name + " to connect?"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold }
+                                    Text { text: "Match code: " + modelData.sas_code; color: Theme.accent; font.family: "monospace"; font.pixelSize: 13; font.weight: Font.Bold }
+                                }
+                                ActionBtn { text: "Decline"; onClicked: Daemon.rejectPair(modelData.device_id) }
+                                ActionBtn { text: "Allow"; positive: true; onClicked: Daemon.approvePair(modelData.device_id) }
+                            }
+                        }
+                    }
+
+                    // HERO CARD: Paired Devices (elevated, champagne-gold highlight at top of Pairing)
+                    Rectangle {
+                        visible: Daemon.trustedPeers.length > 0
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        Layout.preferredHeight: tpCol.implicitHeight + 38
+                        implicitHeight: tpCol.implicitHeight + 38
+                        radius: 13
+                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.08)
+                        border.width: 1
+                        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+
+                        ColumnLayout {
+                            id: tpCol
+                            anchors.fill: parent
+                            anchors.margins: 19
+                            spacing: 12
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                Text {
+                                    text: "Paired Devices"
+                                    color: Theme.foreground
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold
+                                }
+                                Rectangle {
+                                    radius: 10
+                                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.18)
+                                    border.width: 1
+                                    border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.40)
+                                    implicitWidth: countLbl.implicitWidth + 14
+                                    implicitHeight: 21
+                                    Text {
+                                        id: countLbl
+                                        anchors.centerIn: parent
+                                        text: Daemon.trustedPeers.length + " paired"
+                                        color: Theme.accent
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    text: "Encrypted • Noise v2"
+                                    color: Theme.muted
+                                    font.pixelSize: 11
+                                }
+                            }
+
+                            Repeater {
+                                model: Daemon.trustedPeers
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    property var livePeer: root.findDiscovered(modelData.device_id)
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 58
+                                    implicitHeight: 58
+                                    radius: 10
+                                    color: Theme.surface
+                                    border.width: 1
+                                    border.color: livePeer ? Qt.rgba(Theme.success.r, Theme.success.g, Theme.success.b, 0.45) : Theme.border
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 14
+                                        anchors.rightMargin: 14
+                                        spacing: 12
+
+                                        Rectangle {
+                                            width: 34
+                                            height: 34
+                                            radius: 9
+                                            color: livePeer
+                                                   ? Qt.rgba(Theme.success.r, Theme.success.g, Theme.success.b, 0.14)
+                                                   : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
+                                            Rectangle {
+                                                anchors.centerIn: parent
+                                                width: 10
+                                                height: 10
+                                                radius: 5
+                                                color: livePeer ? Theme.success : Theme.accent
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 2
+                                            RowLayout {
+                                                spacing: 8
+                                                Text {
+                                                    text: modelData.device_name
+                                                    color: Theme.foreground
+                                                    font.pixelSize: 14
+                                                    font.weight: Font.DemiBold
+                                                }
+                                                Rectangle {
+                                                    visible: !!livePeer
+                                                    radius: 6
+                                                    color: Qt.rgba(Theme.success.r, Theme.success.g, Theme.success.b, 0.16)
+                                                    implicitWidth: onLbl.implicitWidth + 10
+                                                    implicitHeight: 18
+                                                    Text {
+                                                        id: onLbl
+                                                        anchors.centerIn: parent
+                                                        text: "Online"
+                                                        color: Theme.success
+                                                        font.pixelSize: 10
+                                                        font.weight: Font.DemiBold
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: livePeer
+                                                      ? (livePeer.via_wifi_direct ? "Direct connection • " : "Home Wi-Fi • ") + livePeer.ip
+                                                      : (modelData.last_addr ? "Last seen at " + modelData.last_addr.split(":")[0] : "Paired • Ready to sync")
+                                                color: Theme.muted
+                                                font.pixelSize: 11
+                                            }
+                                        }
+
+                                        ActionBtn {
+                                            text: "Sync"
+                                            primary: true
+                                            onClicked: {
+                                                if (livePeer) Daemon.syncAddr(livePeer.ip + ":" + livePeer.port);
+                                                else if (modelData.last_addr) Daemon.syncAddr(modelData.last_addr);
+                                                else Daemon.syncNow();
+                                            }
+                                        }
+                                        ActionBtn {
+                                            subtle: true
+                                            danger: true
+                                            text: "Remove"
+                                            onClicked: Daemon.removePeer(modelData.device_id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Discoverable on Wi-Fi Card (Fixed title = ON state; Off = Stealth)
+                    CleanCard {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        border.color: Daemon.discoverable ? Theme.accent : Theme.border
+                        Layout.preferredHeight: discRow.implicitHeight + 36
+                        implicitHeight: discRow.implicitHeight + 36
+                        RowLayout {
+                            id: discRow
+                            anchors.fill: parent
+                            anchors.margins: 18
+                            spacing: 16
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                RowLayout {
+                                    spacing: 8
+                                    Rectangle {
+                                        width: 8
+                                        height: 8
+                                        radius: 4
+                                        color: Daemon.discoverable ? Theme.accent : Theme.muted
+                                    }
+                                    Text {
+                                        text: "Discoverable on Wi-Fi"
+                                        color: Theme.foreground
+                                        font.pixelSize: 14
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Text {
+                                        visible: Daemon.discoverable && Daemon.discoverableExpiresIn > 0
+                                        text: {
+                                            const m = Math.floor(Daemon.discoverableExpiresIn / 60);
+                                            const s = Daemon.discoverableExpiresIn % 60;
+                                            return m + ":" + (s < 10 ? "0" + s : s);
+                                        }
+                                        color: Theme.accent
+                                        font.family: "monospace"
+                                        font.pixelSize: 12
+                                    }
+                                    Text {
+                                        visible: !Daemon.discoverable
+                                        text: "Hidden"
+                                        color: Theme.muted
+                                        font.pixelSize: 12
+                                    }
+                                }
+                                Text {
+                                    text: Daemon.discoverable
+                                          ? "Visible on this Wi-Fi so your phone or server can find and pair with this computer."
+                                          : "Off (Stealth) — hidden on Wi-Fi. Turn on briefly to pair a new device."
+                                    color: Theme.muted
+                                    font.pixelSize: 12
+                                    wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                }
+                            }
+                            ActionBtn {
+                                text: Daemon.discoverable ? "Turn Off" : "Turn On"
+                                primary: !Daemon.discoverable
+                                onClicked: Daemon.setDiscoverable(!Daemon.discoverable)
+                            }
+                        }
+                    }
+
+                    // Nearby on Home Wi-Fi (Unpaired devices ready to pair)
+                    CleanCard {
+                        id: nearbyCard
+                        property var nearbyNew: root.unpairedDiscoveredPeers()
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        Layout.preferredHeight: nearCol.implicitHeight + 36
+                        implicitHeight: nearCol.implicitHeight + 36
+                        ColumnLayout {
+                            id: nearCol
+                            anchors.fill: parent
+                            anchors.margins: 18
+                            spacing: 12
+                            Text { text: "Nearby on Wi-Fi"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Text {
+                                visible: nearbyCard.nearbyNew.length === 0
+                                text: "Looking for new devices on this Wi-Fi network..."
+                                color: Theme.muted
+                                font.pixelSize: 13
+                            }
+                            Repeater {
+                                model: nearbyCard.nearbyNew
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 12
+                                    Rectangle {
+                                        width: 8
+                                        height: 8
+                                        radius: 4
+                                        color: Theme.success
+                                    }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 1
+                                        Text { text: modelData.device_name; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.Medium }
+                                        Text { text: modelData.via_wifi_direct ? "Direct connection" : "Home Wi-Fi"; color: Theme.muted; font.pixelSize: 11 }
+                                    }
+                                    ActionBtn {
+                                        text: "Pair"
+                                        primary: true
+                                        onClicked: Daemon.pairAddr(modelData.ip + ":" + modelData.port)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Consolidated Direct Connect (Wi-Fi Direct away from home)
+                    CleanCard {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        Layout.preferredHeight: dcRow.implicitHeight + 36
+                        implicitHeight: dcRow.implicitHeight + 36
+                        RowLayout {
+                            id: dcRow
+                            anchors.fill: parent
+                            anchors.margins: 18
+                            spacing: 20
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Text { text: "Direct Connect (Away from Home)"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold }
+                                Text {
+                                    text: Daemon.wifiDirect.active
+                                          ? "Scan the QR code with your phone's camera to connect directly — no router needed."
+                                          : "Sync directly with your phone when you don't have a shared Wi-Fi network."
+                                    color: Theme.muted
+                                    font.pixelSize: 13
+                                    wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                }
+                                Text {
+                                    visible: !!(Daemon.wifiDirect.active && Daemon.wifiDirect.ssid)
+                                    text: (Daemon.wifiDirect.ssid || "") + "   •   " + (Daemon.wifiDirect.passphrase || "")
+                                    color: Theme.accent
+                                    font.family: "monospace"
+                                    font.pixelSize: 12
+                                }
+                                RowLayout {
+                                    Layout.topMargin: 4
+                                    ActionBtn {
+                                        text: Daemon.wifiDirect.active ? "Turn Off" : "Start Direct Connect"
+                                        primary: !Daemon.wifiDirect.active
+                                        danger: !!Daemon.wifiDirect.active
+                                        onClicked: {
+                                            if (Daemon.wifiDirect.active) Daemon.stopWifiDirect();
+                                            else Daemon.startWifiDirect();
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                visible: !!(Daemon.wifiDirect.active && Daemon.wifiDirect.wifi_qr_payload)
+                                width: 154
+                                height: 154
+                                radius: 10
+                                color: "#ffffff"
+                                QrCode {
+                                    anchors.fill: parent
+                                    anchors.margins: 7
+                                    payload: Daemon.wifiDirect.wifi_qr_payload || ""
+                                }
+                            }
+                        }
+                    }
+
+                    // Subtle optional manual IP fallback (tucked away cleanly)
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 30
+                        Layout.rightMargin: 28
+                        spacing: 8
+                        ActionBtn {
+                            subtle: true
+                            text: root.showManualIp ? "Hide manual address" : "Connect by IP address..."
+                            onClicked: root.showManualIp = !root.showManualIp
+                        }
+                        TextField {
+                            id: manualIpField
+                            visible: root.showManualIp
+                            Layout.preferredWidth: 220
+                            implicitHeight: 32
+                            placeholderText: "192.168.1.50"
+                            color: Theme.foreground
+                            placeholderTextColor: Theme.muted
+                            font.pixelSize: 13
+                            background: Rectangle {
+                                radius: 8
+                                color: Theme.surface
+                                border.width: 1
+                                border.color: Theme.border
+                            }
+                        }
+                        ActionBtn {
+                            visible: root.showManualIp
+                            text: "Pair"
+                            primary: true
+                            onClicked: {
+                                let v = manualIpField.text.trim();
+                                if (v) {
+                                    if (v.indexOf(":") < 0) v = v + ":47747";
+                                    Daemon.pairAddr(v);
+                                    manualIpField.text = "";
+                                }
+                            }
+                        }
+                    }
+
+                    Item { height: 24 }
+                }
+            }
+        }
+    }
+
+    // In-App Obsidian Image Lightbox (click image in Files -> stays inside Valise!)
+    Rectangle {
+        id: imageLightbox
+        visible: root.previewImageRel.length > 0
+        anchors.fill: parent
+        color: Qt.rgba(0.03, 0.03, 0.04, 0.96)
+        focus: visible
+        z: 50
+        Keys.onEscapePressed: root.previewImageRel = ""
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.previewImageRel = ""
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 22
+            spacing: 14
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                ActionBtn {
+                    text: "← Back"
+                    onClicked: root.previewImageRel = ""
+                }
+                Text {
+                    text: root.previewImageName
+                    color: Theme.foreground
+                    font.pixelSize: 15
+                    font.weight: Font.Medium
+                    elide: Text.ElideMiddle
+                    Layout.fillWidth: true
+                }
+                ActionBtn {
+                    text: "Open externally"
+                    onClicked: Daemon.openDriveItem(root.previewImageRel)
+                }
+            }
+
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Image {
+                    anchors.fill: parent
+                    source: Daemon.driveItemUrl(root.previewImageRel)
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    smooth: true
+                    cache: false
+                }
+            }
+        }
+    }
+
+    // Quiet Toast Pill
+    Rectangle {
+        visible: Daemon.toastMessage.length > 0
+        anchors.bottom: parent.bottom
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottomMargin: 22
+        radius: 10
+        color: Theme.surfaceAlt
+        border.width: 1
+        border.color: Theme.border
+        implicitWidth: toastLbl.implicitWidth + 28
+        implicitHeight: 38
+        Text {
+            id: toastLbl
+            anchors.centerIn: parent
+            text: Daemon.toastMessage
+            color: Theme.foreground
+            font.pixelSize: 13
+        }
+    }
+}

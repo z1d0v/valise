@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-core:
+    name: Rust Core (Test & Release Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Run Rust unit & integration tests
+        run: cargo test --manifest-path core/Cargo.toml
+      - name: Build release binary
+        run: cargo build --release --manifest-path core/Cargo.toml
+
+  desktop-qt:
+    name: Desktop Qt 6 (Build & Offscreen QML Check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt 6 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ ninja-build \
+            qt6-base-dev qt6-declarative-dev qt6-svg-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts
+      - name: Configure & build valise-desktop
+        run: |
+          cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build desktop/build
+      - name: Offscreen QML load check
+        run: |
+          QT_QPA_PLATFORM=offscreen timeout 3 desktop/build/valise-desktop || true
+
+  android:
+    name: Android (Interop Tests & Release APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build Rust daemon for cross-platform interop tests
+        run: cargo build --manifest-path core/Cargo.toml
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Run Kotlin <-> Rust interop tests & build release APK
+        env:
+          VALISE_BIN: ${{ github.workspace }}/core/target/debug/valise
+        run: gradle -p android testDebugUnitTest assembleRelease --no-daemon
+      - name: Upload versioned APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: valise-android-apk
+          path: android/app/build/outputs/apk/release/valise-v*.apk

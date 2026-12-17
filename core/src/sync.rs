@@ -1,0 +1,1446 @@
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use ring::digest::{Context as DigestContext, SHA256};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+use tokio::net::TcpStream;
+
+use crate::chunker::read_chunk_slice;
+use crate::crypto::{
+    handshake_client, handshake_server, DeviceIdentity, EncryptedStream, PeerHandshakeInfo,
+    FRAME_TYPE_BLOCK, FRAME_TYPE_CONTROL,
+};
+use crate::protocol::{
+    decode_block_frame, encode_block_frame, ControlMsg, FileEntryWire, FolderOffer,
+};
+use crate::scanner::{build_chunk_index, scan_folder};
+use crate::state::{
+    compare_vv, increment_vv, merge_vv, now_ms, FileRecord, FolderRecord, PendingPair, StateDb,
+    TrustedPeer, VvOrdering,
+};
+use crate::{BLOCK_BATCH_SIZE, DIR_MARKER_HASH, DIR_MODE, STAGE_DIR_NAME, TMP_PREFIX, TRASH_DIR_NAME};
+
+fn is_dir_wire(entry: &FileEntryWire) -> bool {
+    entry.file_hash == DIR_MARKER_HASH || (entry.mode & 0o170000) == 0o040000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TransferProgress {
+    pub active: bool,
+    pub phase: String, // "idle" | "pulling" | "pushing"
+    pub peer_name: String,
+    pub folder_id: String,
+    pub current_file: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub speed_bps: u64,
+}
+
+pub type ProgressHandle = Arc<RwLock<TransferProgress>>;
+
+pub fn new_progress_handle() -> ProgressHandle {
+    Arc::new(RwLock::new(TransferProgress {
+        active: false,
+        phase: "idle".into(),
+        ..Default::default()
+    }))
+}
+
+fn set_progress(handle: &Option<ProgressHandle>, p: TransferProgress) {
+    if let Some(h) = handle {
+        if let Ok(mut w) = h.write() {
+            *w = p;
+        }
+    }
+}
+
+fn clear_progress(handle: &Option<ProgressHandle>) {
+    set_progress(
+        handle,
+        TransferProgress {
+            active: false,
+            phase: "idle".into(),
+            ..Default::default()
+        },
+    );
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionSummary {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub sas_code: String,
+    pub trusted: bool,
+    pub files_pulled: usize,
+    pub files_pushed: usize,
+    pub files_deleted: usize,
+    pub conflicts: usize,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+    pub resumed_chunks: usize,
+}
+
+async fn send_ctrl(stream: &mut EncryptedStream, msg: &ControlMsg) -> Result<()> {
+    let bytes = serde_json::to_vec(msg)?;
+    stream.write_frame(FRAME_TYPE_CONTROL, &bytes).await
+}
+
+async fn recv_ctrl(stream: &mut EncryptedStream) -> Result<ControlMsg> {
+    let (ft, body) = stream.read_frame().await?;
+    if ft != FRAME_TYPE_CONTROL {
+        bail!("expected control frame, got type {ft}");
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+fn validate_safe_rel_path(rel_path: &str) -> Result<PathBuf> {
+    if rel_path.is_empty() || rel_path.starts_with('/') || rel_path.contains('\\') {
+        bail!("unsafe relative path: {rel_path}");
+    }
+    let p = Path::new(rel_path);
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => bail!("path traversal rejected: {rel_path}"),
+        }
+    }
+    Ok(p.to_path_buf())
+}
+
+fn move_to_trash(root: &Path, rel_path: &str) -> Result<()> {
+    let src = root.join(validate_safe_rel_path(rel_path)?);
+    if !src.exists() {
+        return Ok(());
+    }
+    let trash_base = root.join(TRASH_DIR_NAME).join(format!("{}", now_ms() / 1000));
+    let dst = trash_base.join(rel_path);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(&src, &dst).is_err() {
+        fs::copy(&src, &dst)?;
+        fs::remove_file(&src)?;
+    }
+    Ok(())
+}
+
+fn make_conflict_rel_path(rel_path: &str, device_id: &str) -> String {
+    let short_id = &device_id[..device_id.len().min(6)];
+    let ts = now_ms() / 1000;
+    let p = Path::new(rel_path);
+    let parent = p.parent().and_then(|x| x.to_str()).unwrap_or("");
+    let stem = p.file_stem().and_then(|x| x.to_str()).unwrap_or("file");
+    let ext = p.extension().and_then(|x| x.to_str());
+    let name = match ext {
+        Some(e) => format!("{stem}.sync-conflict-{ts}-{short_id}.{e}"),
+        None => format!("{stem}.sync-conflict-{ts}-{short_id}"),
+    };
+    if parent.is_empty() {
+        name
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn set_file_mtime(path: &Path, mtime_ms: i64) {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+            let secs = mtime_ms / 1000;
+            let nsecs = (mtime_ms % 1000) * 1_000_000;
+            let times = [
+                libc::timespec {
+                    tv_sec: secs,
+                    tv_nsec: nsecs,
+                },
+                libc::timespec {
+                    tv_sec: secs,
+                    tv_nsec: nsecs,
+                },
+            ];
+            unsafe {
+                libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mtime_ms);
+    }
+}
+
+fn stage_chunk_path(stage_dir: &Path, hash: &str) -> Result<PathBuf> {
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("invalid chunk hash: {hash}");
+    }
+    Ok(stage_dir.join(format!("{hash}.chk")))
+}
+
+fn has_valid_staged_chunk(stage_dir: &Path, hash: &str, expected_len: u32) -> bool {
+    let Ok(p) = stage_chunk_path(stage_dir, hash) else {
+        return false;
+    };
+    fs::metadata(&p)
+        .map(|m| m.is_file() && m.len() == expected_len as u64)
+        .unwrap_or(false)
+}
+
+fn write_staged_chunk(stage_dir: &Path, hash: &str, data: &[u8]) -> Result<()> {
+    fs::create_dir_all(stage_dir)?;
+    let dst = stage_chunk_path(stage_dir, hash)?;
+    let tmp = stage_dir.join(format!("{TMP_PREFIX}{}", uuid::Uuid::new_v4().simple()));
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+fn filter_offered_folders(db: &StateDb, peer: &TrustedPeer) -> Result<Vec<FolderRecord>> {
+    let folders = db.list_folders()?;
+    Ok(folders
+        .into_iter()
+        .filter(|f| {
+            f.enabled
+                && (peer.allowed_folders.is_empty()
+                    || peer.allowed_folders.iter().any(|a| a == &f.folder_id))
+        })
+        .collect())
+}
+
+fn check_or_record_trust(
+    db: &StateDb,
+    peer_info: &PeerHandshakeInfo,
+    remote_addr: &str,
+    auto_trust_if_pairing: bool,
+) -> Result<Option<TrustedPeer>> {
+    let pub_b64 = B64.encode(&peer_info.identity_pub);
+    if let Some(mut existing) = db.get_trusted_peer(&peer_info.device_id)? {
+        if existing.identity_pub_b64 != pub_b64 {
+            bail!(
+                "SECURITY ALERT: peer {} presented a DIFFERENT public key!",
+                peer_info.device_id
+            );
+        }
+        existing.device_name = peer_info.device_name.clone();
+        existing.last_seen = now_ms();
+        existing.last_addr = Some(remote_addr.to_string());
+        db.upsert_trusted_peer(&existing)?;
+        return Ok(Some(existing));
+    }
+
+    if auto_trust_if_pairing {
+        let now = now_ms();
+        let tp = TrustedPeer {
+            device_id: peer_info.device_id.clone(),
+            device_name: peer_info.device_name.clone(),
+            identity_pub_b64: pub_b64,
+            paired_at: now,
+            last_seen: now,
+            last_addr: Some(remote_addr.to_string()),
+            allowed_folders: Vec::new(),
+        };
+        db.upsert_trusted_peer(&tp)?;
+        let _ = db.log_event(
+            "paired",
+            "",
+            &tp.device_id,
+            &format!("Paired with {} (SAS {})", tp.device_name, peer_info.sas_code),
+        );
+        return Ok(Some(tp));
+    }
+
+    db.record_pending_pair(&PendingPair {
+        device_id: peer_info.device_id.clone(),
+        device_name: peer_info.device_name.clone(),
+        identity_pub_b64: pub_b64,
+        sas_code: peer_info.sas_code.clone(),
+        remote_addr: remote_addr.to_string(),
+        seen_at: now_ms(),
+    })?;
+    let _ = db.log_event(
+        "pair_request",
+        "",
+        &peer_info.device_id,
+        &format!(
+            "Pairing request from {} — verify SAS code {}",
+            peer_info.device_name, peer_info.sas_code
+        ),
+    );
+    Ok(None)
+}
+
+/// Pulling role: disk-streaming, resumable, zero-OOM batched block puller.
+async fn run_pull_phase(
+    stream: &mut EncryptedStream,
+    db: &StateDb,
+    local_device_id: &str,
+    peer_id: &str,
+    peer_name: &str,
+    shared_folders: &[FolderRecord],
+    progress: &Option<ProgressHandle>,
+) -> Result<(usize, usize, usize, u64, usize)> {
+    let mut files_pulled = 0usize;
+    let mut files_deleted = 0usize;
+    let mut conflicts = 0usize;
+    let mut bytes_received = 0u64;
+    let mut resumed_chunks = 0usize;
+    let started_at = Instant::now();
+
+    for folder in shared_folders {
+        let remote_entries = match recv_ctrl(stream).await? {
+            ControlMsg::FolderIndex { folder_id, entries } if folder_id == folder.folder_id => {
+                entries
+            }
+            other => bail!("expected FolderIndex for {}, got {:?}", folder.folder_id, other),
+        };
+
+        if folder.sync_mode == "send_only" {
+            send_ctrl(
+                stream,
+                &ControlMsg::RequestBlocks {
+                    folder_id: folder.folder_id.clone(),
+                    hashes: Vec::new(),
+                },
+            )
+            .await?;
+            let _ = recv_ctrl(stream).await?;
+            continue;
+        }
+
+        let local_map: HashMap<String, FileRecord> = db
+            .list_files(&folder.folder_id)?
+            .into_iter()
+            .map(|r| (r.rel_path.clone(), r))
+            .collect();
+        let local_chunks = build_chunk_index(db, &folder.folder_id)?;
+        let root = PathBuf::from(&folder.local_path);
+        let stage_dir = root.join(STAGE_DIR_NAME);
+
+        enum Action {
+            PullLive(FileEntryWire, Option<FileRecord>, bool),
+            ApplyDelete(FileEntryWire),
+            MergeMetadataOnly(FileRecord),
+        }
+
+        let mut actions = Vec::new();
+        let mut needed_hashes: Vec<String> = Vec::new();
+        let mut needed_seen: HashSet<String> = HashSet::new();
+        let mut bytes_total = 0u64;
+        let mut live_files_total = 0usize;
+
+        let mut collect_needed = |remote: &FileEntryWire| {
+            live_files_total += 1;
+            for c in &remote.chunks {
+                if local_chunks.contains_key(&c.hash) {
+                    continue;
+                }
+                if has_valid_staged_chunk(&stage_dir, &c.hash, c.len) {
+                    resumed_chunks += 1;
+                    continue;
+                }
+                if needed_seen.insert(c.hash.clone()) {
+                    needed_hashes.push(c.hash.clone());
+                    bytes_total += c.len as u64;
+                }
+            }
+        };
+
+        for remote in remote_entries {
+            if validate_safe_rel_path(&remote.rel_path).is_err() {
+                continue;
+            }
+            match local_map.get(&remote.rel_path) {
+                None => {
+                    if remote.deleted {
+                        actions.push(Action::MergeMetadataOnly(FileRecord {
+                            folder_id: folder.folder_id.clone(),
+                            rel_path: remote.rel_path,
+                            size: 0,
+                            mtime_ms: remote.mtime_ms,
+                            mode: remote.mode,
+                            deleted: true,
+                            file_hash: String::new(),
+                            chunks: Vec::new(),
+                            version: remote.version,
+                            modified_by: remote.modified_by,
+                            updated_at: now_ms(),
+                        }));
+                    } else {
+                        collect_needed(&remote);
+                        actions.push(Action::PullLive(remote, None, false));
+                    }
+                }
+                Some(local) => {
+                    if local.deleted == remote.deleted && local.file_hash == remote.file_hash {
+                        let merged = merge_vv(&local.version, &remote.version);
+                        if merged != local.version {
+                            let mut updated = local.clone();
+                            updated.version = merged;
+                            updated.updated_at = now_ms();
+                            actions.push(Action::MergeMetadataOnly(updated));
+                        }
+                        continue;
+                    }
+
+                    match compare_vv(&local.version, &remote.version) {
+                        VvOrdering::Equal | VvOrdering::LocalDominates => {}
+                        VvOrdering::RemoteDominates => {
+                            if remote.deleted {
+                                actions.push(Action::ApplyDelete(remote));
+                            } else {
+                                collect_needed(&remote);
+                                actions.push(Action::PullLive(remote, Some(local.clone()), false));
+                            }
+                        }
+                        VvOrdering::Concurrent => {
+                            if local.deleted && !remote.deleted {
+                                collect_needed(&remote);
+                                actions.push(Action::PullLive(remote, Some(local.clone()), false));
+                            } else if !local.deleted && remote.deleted {
+                                let mut kept = local.clone();
+                                kept.version = increment_vv(
+                                    &merge_vv(&local.version, &remote.version),
+                                    local_device_id,
+                                );
+                                kept.modified_by = local_device_id.to_string();
+                                kept.updated_at = now_ms();
+                                actions.push(Action::MergeMetadataOnly(kept));
+                            } else {
+                                collect_needed(&remote);
+                                actions.push(Action::PullLive(remote, Some(local.clone()), true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stream missing chunks directly to disk staging directory in bounded batches
+        let mut folder_bytes_done = 0u64;
+        for batch in needed_hashes.chunks(BLOCK_BATCH_SIZE) {
+            send_ctrl(
+                stream,
+                &ControlMsg::RequestBlocks {
+                    folder_id: folder.folder_id.clone(),
+                    hashes: batch.to_vec(),
+                },
+            )
+            .await?;
+
+            loop {
+                let (ft, body) = stream.read_frame().await?;
+                if ft == FRAME_TYPE_BLOCK {
+                    let (hash, data) = decode_block_frame(&body)?;
+                    let mut h = DigestContext::new(&SHA256);
+                    h.update(&data);
+                    let actual = hex::encode(h.finish().as_ref());
+                    if actual != hash {
+                        bail!("corrupted block received: expected {hash}, got {actual}");
+                    }
+                    write_staged_chunk(&stage_dir, &hash, &data)?;
+                    bytes_received += data.len() as u64;
+                    folder_bytes_done += data.len() as u64;
+                    let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+                    set_progress(
+                        progress,
+                        TransferProgress {
+                            active: true,
+                            phase: "pulling".into(),
+                            peer_name: peer_name.to_string(),
+                            folder_id: folder.folder_id.clone(),
+                            current_file: format!("Streaming chunks ({} files)", live_files_total),
+                            files_done: files_pulled,
+                            files_total: live_files_total,
+                            bytes_done: folder_bytes_done,
+                            bytes_total,
+                            speed_bps: (bytes_received as f64 / elapsed) as u64,
+                        },
+                    );
+                } else {
+                    let msg: ControlMsg = serde_json::from_slice(&body)?;
+                    match msg {
+                        ControlMsg::BlocksComplete { .. } => break,
+                        ControlMsg::Error { message } => bail!("peer block error: {message}"),
+                        other => bail!("unexpected control frame during block transfer: {:?}", other),
+                    }
+                }
+            }
+        }
+
+        // Send empty RequestBlocks sentinel to signal end of block pull for this folder
+        send_ctrl(
+            stream,
+            &ControlMsg::RequestBlocks {
+                folder_id: folder.folder_id.clone(),
+                hashes: Vec::new(),
+            },
+        )
+        .await?;
+        let _ = recv_ctrl(stream).await?; // BlocksComplete sentinel ack
+
+        let get_chunk = |hash: &str| -> Result<Vec<u8>> {
+            let staged = stage_chunk_path(&stage_dir, hash)?;
+            if staged.exists() {
+                return Ok(fs::read(&staged)?);
+            }
+            if let Some((src_rel, meta)) = local_chunks.get(hash) {
+                return read_chunk_slice(&root.join(src_rel), meta.offset, meta.len);
+            }
+            Err(anyhow!("missing chunk {hash}"))
+        };
+
+        let mut assembled_in_folder = 0usize;
+        let mut delete_actions: Vec<FileEntryWire> = Vec::new();
+        for action in actions {
+            match action {
+                Action::MergeMetadataOnly(rec) => {
+                    db.upsert_file(&rec)?;
+                }
+                Action::ApplyDelete(remote) => {
+                    delete_actions.push(remote);
+                }
+                Action::PullLive(remote, existing_local, is_conflict) => {
+                    if is_dir_wire(&remote) {
+                        let dst_path = root.join(validate_safe_rel_path(&remote.rel_path)?);
+                        fs::create_dir_all(&dst_path)?;
+                        let final_version = match existing_local.as_ref() {
+                            Some(local) => merge_vv(&local.version, &remote.version),
+                            None => remote.version.clone(),
+                        };
+                        db.upsert_file(&FileRecord {
+                            folder_id: folder.folder_id.clone(),
+                            rel_path: remote.rel_path.clone(),
+                            size: 0,
+                            mtime_ms: remote.mtime_ms,
+                            mode: DIR_MODE,
+                            deleted: false,
+                            file_hash: DIR_MARKER_HASH.to_string(),
+                            chunks: Vec::new(),
+                            version: final_version,
+                            modified_by: remote.modified_by,
+                            updated_at: now_ms(),
+                        })?;
+                        let _ = db.log_event(
+                            "pull",
+                            &folder.folder_id,
+                            peer_id,
+                            &format!("Synced folder {}", remote.rel_path),
+                        );
+                        continue;
+                    }
+                    let target_rel = if is_conflict {
+                        let local = existing_local.as_ref().unwrap();
+                        let remote_wins = (remote.mtime_ms, &remote.modified_by)
+                            > (local.mtime_ms, &local.modified_by);
+                        if remote_wins {
+                            let conflict_rel =
+                                make_conflict_rel_path(&local.rel_path, local_device_id);
+                            let src = root.join(&local.rel_path);
+                            let dst = root.join(&conflict_rel);
+                            if src.exists() {
+                                if let Some(p) = dst.parent() {
+                                    fs::create_dir_all(p)?;
+                                }
+                                fs::copy(&src, &dst)?;
+                            }
+                            let mut conflict_rec = local.clone();
+                            conflict_rec.rel_path = conflict_rel.clone();
+                            conflict_rec.version = {
+                                let mut v = std::collections::BTreeMap::new();
+                                v.insert(local_device_id.to_string(), 1u64);
+                                v
+                            };
+                            conflict_rec.updated_at = now_ms();
+                            db.upsert_file(&conflict_rec)?;
+                            conflicts += 1;
+                            let _ = db.log_event(
+                                "conflict",
+                                &folder.folder_id,
+                                peer_id,
+                                &format!(
+                                    "Conflict on {} -> saved local copy as {}",
+                                    remote.rel_path, conflict_rel
+                                ),
+                            );
+                            remote.rel_path.clone()
+                        } else {
+                            let mut kept = local.clone();
+                            kept.version = increment_vv(
+                                &merge_vv(&local.version, &remote.version),
+                                local_device_id,
+                            );
+                            kept.modified_by = local_device_id.to_string();
+                            kept.updated_at = now_ms();
+                            db.upsert_file(&kept)?;
+
+                            let conflict_rel =
+                                make_conflict_rel_path(&remote.rel_path, &remote.modified_by);
+                            conflicts += 1;
+                            let _ = db.log_event(
+                                "conflict",
+                                &folder.folder_id,
+                                peer_id,
+                                &format!(
+                                    "Conflict on {} -> saved remote copy as {}",
+                                    remote.rel_path, conflict_rel
+                                ),
+                            );
+                            conflict_rel
+                        }
+                    } else {
+                        remote.rel_path.clone()
+                    };
+
+                    set_progress(
+                        progress,
+                        TransferProgress {
+                            active: true,
+                            phase: "pulling".into(),
+                            peer_name: peer_name.to_string(),
+                            folder_id: folder.folder_id.clone(),
+                            current_file: target_rel.clone(),
+                            files_done: assembled_in_folder,
+                            files_total: live_files_total,
+                            bytes_done: folder_bytes_done,
+                            bytes_total,
+                            speed_bps: (bytes_received as f64
+                                / started_at.elapsed().as_secs_f64().max(0.05))
+                                as u64,
+                        },
+                    );
+
+                    let dst_path = root.join(validate_safe_rel_path(&target_rel)?);
+                    if let Some(parent) = dst_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let tmp_name = format!("{}{}", TMP_PREFIX, uuid::Uuid::new_v4().simple());
+                    let tmp_path = dst_path.parent().unwrap_or(&root).join(tmp_name);
+
+                    let mut out = File::create(&tmp_path).with_context(|| {
+                        format!("failed creating temp file {}", tmp_path.display())
+                    })?;
+                    let mut full_hasher = DigestContext::new(&SHA256);
+                    for c in &remote.chunks {
+                        let chunk_bytes = get_chunk(&c.hash)?;
+                        full_hasher.update(&chunk_bytes);
+                        out.write_all(&chunk_bytes)?;
+                    }
+                    out.sync_all()?;
+                    drop(out);
+
+                    let assembled_hash = hex::encode(full_hasher.finish().as_ref());
+                    if assembled_hash != remote.file_hash {
+                        let _ = fs::remove_file(&tmp_path);
+                        bail!(
+                            "integrity mismatch assembling {}: expected {}, got {}",
+                            target_rel,
+                            remote.file_hash,
+                            assembled_hash
+                        );
+                    }
+
+                    set_file_mtime(&tmp_path, remote.mtime_ms);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if remote.mode != 0 {
+                            let _ = fs::set_permissions(
+                                &tmp_path,
+                                fs::Permissions::from_mode(remote.mode),
+                            );
+                        }
+                    }
+                    fs::rename(&tmp_path, &dst_path)?;
+
+                    let final_version = if is_conflict && target_rel == remote.rel_path {
+                        let local = existing_local.as_ref().unwrap();
+                        increment_vv(&merge_vv(&local.version, &remote.version), local_device_id)
+                    } else if is_conflict {
+                        let mut v = std::collections::BTreeMap::new();
+                        v.insert(local_device_id.to_string(), 1);
+                        v
+                    } else {
+                        remote.version.clone()
+                    };
+
+                    db.upsert_file(&FileRecord {
+                        folder_id: folder.folder_id.clone(),
+                        rel_path: target_rel.clone(),
+                        size: remote.size,
+                        mtime_ms: remote.mtime_ms,
+                        mode: remote.mode,
+                        deleted: false,
+                        file_hash: remote.file_hash,
+                        chunks: remote.chunks,
+                        version: final_version,
+                        modified_by: remote.modified_by,
+                        updated_at: now_ms(),
+                    })?;
+                    files_pulled += 1;
+                    assembled_in_folder += 1;
+                    let _ = db.log_event(
+                        "pull",
+                        &folder.folder_id,
+                        peer_id,
+                        &format!("Synced {}", target_rel),
+                    );
+                }
+            }
+        }
+
+        // Apply deletes deepest-path-first so files inside a deleted folder are trashed before removing the empty directory.
+        delete_actions.sort_by(|a, b| b.rel_path.len().cmp(&a.rel_path.len()));
+        for remote in delete_actions {
+            let dst_path = root.join(validate_safe_rel_path(&remote.rel_path)?);
+            if is_dir_wire(&remote) || dst_path.is_dir() {
+                let _ = fs::remove_dir(&dst_path);
+            } else {
+                move_to_trash(&root, &remote.rel_path)?;
+            }
+            db.upsert_file(&FileRecord {
+                folder_id: folder.folder_id.clone(),
+                rel_path: remote.rel_path.clone(),
+                size: 0,
+                mtime_ms: remote.mtime_ms,
+                mode: remote.mode,
+                deleted: true,
+                file_hash: String::new(),
+                chunks: Vec::new(),
+                version: remote.version,
+                modified_by: remote.modified_by,
+                updated_at: now_ms(),
+            })?;
+            files_deleted += 1;
+            let _ = db.log_event(
+                "delete",
+                &folder.folder_id,
+                peer_id,
+                &format!("Removed {} (deleted on peer)", remote.rel_path),
+            );
+        }
+
+        // Clean staging dir after successful folder pull
+        if stage_dir.exists() {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+    }
+
+    send_ctrl(
+        stream,
+        &ControlMsg::SyncDone {
+            files_pulled,
+            files_deleted,
+            conflicts,
+            bytes_received,
+        },
+    )
+    .await?;
+
+    Ok((
+        files_pulled,
+        files_deleted,
+        conflicts,
+        bytes_received,
+        resumed_chunks,
+    ))
+}
+
+/// Pushing role: sends FolderIndex and responds to bounded RequestBlocks batches until empty sentinel.
+async fn run_push_phase(
+    stream: &mut EncryptedStream,
+    db: &StateDb,
+    local_device_id: &str,
+    peer_name: &str,
+    shared_folders: &[FolderRecord],
+    progress: &Option<ProgressHandle>,
+) -> Result<(usize, u64)> {
+    let mut bytes_sent = 0u64;
+    let started_at = Instant::now();
+
+    for folder in shared_folders {
+        let _ = scan_folder(db, folder, local_device_id);
+        let entries: Vec<FileEntryWire> = if folder.sync_mode == "receive_only" {
+            Vec::new()
+        } else {
+            db.list_files(&folder.folder_id)?
+                .into_iter()
+                .map(|r| r.to_wire())
+                .collect()
+        };
+
+        send_ctrl(
+            stream,
+            &ControlMsg::FolderIndex {
+                folder_id: folder.folder_id.clone(),
+                entries,
+            },
+        )
+        .await?;
+
+        let chunk_index = build_chunk_index(db, &folder.folder_id)?;
+        let root = PathBuf::from(&folder.local_path);
+
+        loop {
+            let requested = match recv_ctrl(stream).await? {
+                ControlMsg::RequestBlocks { folder_id, hashes }
+                    if folder_id == folder.folder_id =>
+                {
+                    hashes
+                }
+                other => bail!("expected RequestBlocks, got {:?}", other),
+            };
+
+            if requested.is_empty() {
+                send_ctrl(
+                    stream,
+                    &ControlMsg::BlocksComplete {
+                        folder_id: folder.folder_id.clone(),
+                        sent_count: 0,
+                        missing_hashes: Vec::new(),
+                    },
+                )
+                .await?;
+                break;
+            }
+
+            let mut sent_count = 0usize;
+            let mut missing_hashes = Vec::new();
+            for hash in requested {
+                if let Some((rel_path, meta)) = chunk_index.get(&hash) {
+                    match read_chunk_slice(&root.join(rel_path), meta.offset, meta.len) {
+                        Ok(bytes) => {
+                            bytes_sent += bytes.len() as u64;
+                            let frame = encode_block_frame(&hash, &bytes);
+                            stream.write_frame(FRAME_TYPE_BLOCK, &frame).await?;
+                            sent_count += 1;
+                            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+                            set_progress(
+                                progress,
+                                TransferProgress {
+                                    active: true,
+                                    phase: "pushing".into(),
+                                    peer_name: peer_name.to_string(),
+                                    folder_id: folder.folder_id.clone(),
+                                    current_file: rel_path.clone(),
+                                    files_done: sent_count,
+                                    files_total: sent_count,
+                                    bytes_done: bytes_sent,
+                                    bytes_total: bytes_sent,
+                                    speed_bps: (bytes_sent as f64 / elapsed) as u64,
+                                },
+                            );
+                        }
+                        Err(_) => missing_hashes.push(hash),
+                    }
+                } else {
+                    missing_hashes.push(hash);
+                }
+            }
+
+            send_ctrl(
+                stream,
+                &ControlMsg::BlocksComplete {
+                    folder_id: folder.folder_id.clone(),
+                    sent_count,
+                    missing_hashes,
+                },
+            )
+            .await?;
+        }
+    }
+
+    let peer_pulled = match recv_ctrl(stream).await? {
+        ControlMsg::SyncDone { files_pulled, .. } => files_pulled,
+        other => bail!("expected SyncDone, got {:?}", other),
+    };
+
+    Ok((peer_pulled, bytes_sent))
+}
+
+pub async fn handle_incoming_session(
+    stream: TcpStream,
+    identity: &DeviceIdentity,
+    device_name: &str,
+    db: &StateDb,
+    pairing_mode_open: bool,
+) -> Result<SessionSummary> {
+    handle_incoming_session_with_progress(stream, identity, device_name, db, pairing_mode_open, None)
+        .await
+}
+
+pub async fn handle_incoming_session_with_progress(
+    stream: TcpStream,
+    identity: &DeviceIdentity,
+    device_name: &str,
+    db: &StateDb,
+    pairing_mode_open: bool,
+    progress: Option<ProgressHandle>,
+) -> Result<SessionSummary> {
+    let remote_addr = stream
+        .peer_addr()
+        .map(|a| format!("{}:{}", a.ip(), crate::DEFAULT_SYNC_PORT))
+        .unwrap_or_else(|_| "unknown".into());
+    let (mut enc, peer_info) = handshake_server(stream, identity, device_name).await?;
+
+    let mut summary = SessionSummary {
+        peer_id: peer_info.device_id.clone(),
+        peer_name: peer_info.device_name.clone(),
+        sas_code: peer_info.sas_code.clone(),
+        ..Default::default()
+    };
+
+    let trusted_peer = check_or_record_trust(db, &peer_info, &remote_addr, pairing_mode_open)?;
+    let is_trusted = trusted_peer.is_some();
+
+    send_ctrl(
+        &mut enc,
+        &ControlMsg::TrustStatus {
+            trusted: is_trusted,
+            pairing_pending: !is_trusted,
+            message: if is_trusted {
+                "trusted".into()
+            } else {
+                format!(
+                    "Awaiting approval on {device_name} (SAS {})",
+                    peer_info.sas_code
+                )
+            },
+        },
+    )
+    .await?;
+
+    let client_trust = recv_ctrl(&mut enc).await?;
+    let client_trusted = matches!(client_trust, ControlMsg::TrustStatus { trusted: true, .. });
+
+    if !is_trusted || !client_trusted {
+        summary.trusted = false;
+        return Ok(summary);
+    }
+
+    summary.trusted = true;
+    let peer = trusted_peer.unwrap();
+
+    let my_folders = filter_offered_folders(db, &peer)?;
+    let client_folders = match recv_ctrl(&mut enc).await? {
+        ControlMsg::FolderList { folders } => folders,
+        other => bail!("expected FolderList from client, got {:?}", other),
+    };
+    send_ctrl(
+        &mut enc,
+        &ControlMsg::FolderList {
+            folders: my_folders
+                .iter()
+                .map(|f| FolderOffer {
+                    folder_id: f.folder_id.clone(),
+                    label: f.label.clone(),
+                    sync_mode: f.sync_mode.clone(),
+                })
+                .collect(),
+        },
+    )
+    .await?;
+
+    let client_ids: HashSet<String> = client_folders.into_iter().map(|f| f.folder_id).collect();
+    let mut shared: Vec<FolderRecord> = my_folders
+        .into_iter()
+        .filter(|f| client_ids.contains(&f.folder_id))
+        .collect();
+    shared.sort_by(|a, b| a.folder_id.cmp(&b.folder_id));
+
+    let res = async {
+        let (pushed, bytes_sent) = run_push_phase(
+            &mut enc,
+            db,
+            &identity.device_id,
+            &peer.device_name,
+            &shared,
+            &progress,
+        )
+        .await?;
+        let (pulled, deleted, conflicts, bytes_received, resumed) = run_pull_phase(
+            &mut enc,
+            db,
+            &identity.device_id,
+            &peer.device_id,
+            &peer.device_name,
+            &shared,
+            &progress,
+        )
+        .await?;
+        Ok::<_, anyhow::Error>((pushed, bytes_sent, pulled, deleted, conflicts, bytes_received, resumed))
+    }
+    .await;
+
+    clear_progress(&progress);
+    let (pushed, bytes_sent, pulled, deleted, conflicts, bytes_received, resumed) = res?;
+    summary.files_pushed = pushed;
+    summary.bytes_sent = bytes_sent;
+    summary.files_pulled = pulled;
+    summary.files_deleted = deleted;
+    summary.conflicts = conflicts;
+    summary.bytes_received = bytes_received;
+    summary.resumed_chunks = resumed;
+    Ok(summary)
+}
+
+pub async fn sync_with_peer(
+    addr: &str,
+    identity: &DeviceIdentity,
+    device_name: &str,
+    db: &StateDb,
+    trust_peer_now: bool,
+) -> Result<SessionSummary> {
+    sync_with_peer_progress(addr, identity, device_name, db, trust_peer_now, None).await
+}
+
+pub async fn sync_with_peer_progress(
+    addr: &str,
+    identity: &DeviceIdentity,
+    device_name: &str,
+    db: &StateDb,
+    trust_peer_now: bool,
+    progress: Option<ProgressHandle>,
+) -> Result<SessionSummary> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("failed connecting to peer at {addr}"))?;
+    let (mut enc, peer_info) = handshake_client(stream, identity, device_name).await?;
+
+    let mut summary = SessionSummary {
+        peer_id: peer_info.device_id.clone(),
+        peer_name: peer_info.device_name.clone(),
+        sas_code: peer_info.sas_code.clone(),
+        ..Default::default()
+    };
+
+    let server_trust = recv_ctrl(&mut enc).await?;
+    let server_trusted = matches!(server_trust, ControlMsg::TrustStatus { trusted: true, .. });
+
+    let trusted_peer = check_or_record_trust(db, &peer_info, addr, trust_peer_now)?;
+    let is_trusted = trusted_peer.is_some();
+
+    send_ctrl(
+        &mut enc,
+        &ControlMsg::TrustStatus {
+            trusted: is_trusted,
+            pairing_pending: !is_trusted,
+            message: if is_trusted {
+                "trusted".into()
+            } else {
+                format!(
+                    "Awaiting approval on {device_name} (SAS {})",
+                    peer_info.sas_code
+                )
+            },
+        },
+    )
+    .await?;
+
+    if !is_trusted || !server_trusted {
+        summary.trusted = false;
+        return Ok(summary);
+    }
+
+    summary.trusted = true;
+    let peer = trusted_peer.unwrap();
+
+    let my_folders = filter_offered_folders(db, &peer)?;
+    send_ctrl(
+        &mut enc,
+        &ControlMsg::FolderList {
+            folders: my_folders
+                .iter()
+                .map(|f| FolderOffer {
+                    folder_id: f.folder_id.clone(),
+                    label: f.label.clone(),
+                    sync_mode: f.sync_mode.clone(),
+                })
+                .collect(),
+        },
+    )
+    .await?;
+
+    let server_folders = match recv_ctrl(&mut enc).await? {
+        ControlMsg::FolderList { folders } => folders,
+        other => bail!("expected FolderList from server, got {:?}", other),
+    };
+
+    let server_ids: HashSet<String> = server_folders.into_iter().map(|f| f.folder_id).collect();
+    let mut shared: Vec<FolderRecord> = my_folders
+        .into_iter()
+        .filter(|f| server_ids.contains(&f.folder_id))
+        .collect();
+    shared.sort_by(|a, b| a.folder_id.cmp(&b.folder_id));
+
+    for folder in &shared {
+        let _ = scan_folder(db, folder, &identity.device_id);
+    }
+
+    let res = async {
+        let (pulled, deleted, conflicts, bytes_received, resumed) = run_pull_phase(
+            &mut enc,
+            db,
+            &identity.device_id,
+            &peer.device_id,
+            &peer.device_name,
+            &shared,
+            &progress,
+        )
+        .await?;
+        let (pushed, bytes_sent) = run_push_phase(
+            &mut enc,
+            db,
+            &identity.device_id,
+            &peer.device_name,
+            &shared,
+            &progress,
+        )
+        .await?;
+        Ok::<_, anyhow::Error>((pulled, deleted, conflicts, bytes_received, resumed, pushed, bytes_sent))
+    }
+    .await;
+
+    clear_progress(&progress);
+    let (pulled, deleted, conflicts, bytes_received, resumed, pushed, bytes_sent) = res?;
+    summary.files_pulled = pulled;
+    summary.files_deleted = deleted;
+    summary.conflicts = conflicts;
+    summary.bytes_received = bytes_received;
+    summary.resumed_chunks = resumed;
+    summary.files_pushed = pushed;
+    summary.bytes_sent = bytes_sent;
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunker::chunk_bytes;
+    use crate::scanner::{list_conflicts, list_trash, resolve_conflict, restore_trash_item};
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_full_bidirectional_sync_and_conflict_resolution() {
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+
+        let vault_a = dir_a.path().join("docs");
+        let vault_b = dir_b.path().join("docs");
+        fs::create_dir_all(&vault_a).unwrap();
+        fs::create_dir_all(&vault_b).unwrap();
+
+        fs::write(vault_a.join("from_server.txt"), b"hello from server").unwrap();
+        fs::write(vault_b.join("from_pc.txt"), b"hello from pc").unwrap();
+
+        let id_a = DeviceIdentity::load_or_generate(&dir_a.path().join("id.key")).unwrap();
+        let id_b = DeviceIdentity::load_or_generate(&dir_b.path().join("id.key")).unwrap();
+
+        let db_a = StateDb::open(&dir_a.path().join("state.db")).unwrap();
+        let db_b = StateDb::open(&dir_b.path().join("state.db")).unwrap();
+
+        db_a.upsert_folder("docs", "Docs", vault_a.to_str().unwrap(), true, "send_receive")
+            .unwrap();
+        db_b.upsert_folder("docs", "Docs", vault_b.to_str().unwrap(), true, "send_receive")
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server_task = tokio::spawn({
+            let db_a = db_a.clone();
+            async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let res = handle_incoming_session(sock, &id_a, "server", &db_a, true)
+                    .await
+                    .unwrap();
+                (res, id_a, listener)
+            }
+        });
+
+        let summary = sync_with_peer(&addr, &id_b, "pc", &db_b, true)
+            .await
+            .unwrap();
+        let (srv_res, id_a_back, listener) = server_task.await.unwrap();
+
+        assert!(summary.trusted && srv_res.trusted);
+        assert_eq!(
+            fs::read_to_string(vault_b.join("from_server.txt")).unwrap(),
+            "hello from server"
+        );
+        assert_eq!(
+            fs::read_to_string(vault_a.join("from_pc.txt")).unwrap(),
+            "hello from pc"
+        );
+
+        // Offline conflict -> non-destructive conflict copy -> resolve via API helper!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(vault_a.join("from_server.txt"), b"edited on server").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(vault_b.join("from_server.txt"), b"edited on pc later").unwrap();
+
+        let server_task2 = tokio::spawn({
+            let db_a = db_a.clone();
+            async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                handle_incoming_session(sock, &id_a_back, "server", &db_a, false)
+                    .await
+                    .unwrap()
+            }
+        });
+
+        let summary2 = sync_with_peer(&addr, &id_b, "pc", &db_b, false)
+            .await
+            .unwrap();
+        let _ = server_task2.await.unwrap();
+
+        assert_eq!(summary2.conflicts, 1);
+        let conflicts = list_conflicts(&db_b).unwrap();
+        assert_eq!(conflicts.len(), 1);
+        resolve_conflict(
+            &db_b,
+            &id_b.device_id,
+            "docs",
+            &conflicts[0].conflict_rel_path,
+            "keep_canonical",
+        )
+        .unwrap();
+        assert_eq!(list_conflicts(&db_b).unwrap().len(), 0);
+        // The discarded conflict copy is safely in .lanvault-trash and restorable!
+        let trash = list_trash(&db_b).unwrap();
+        assert_eq!(trash.len(), 1);
+        restore_trash_item(&db_b, &id_b.device_id, "docs", &trash[0].trash_id).unwrap();
+        assert_eq!(list_conflicts(&db_b).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_large_streaming_and_resumable_stage_chunks() {
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+        let vault_a = dir_a.path().join("media");
+        let vault_b = dir_b.path().join("media");
+        fs::create_dir_all(&vault_a).unwrap();
+        fs::create_dir_all(&vault_b).unwrap();
+
+        // Generate a 4.5 MiB pseudo-random binary file (70+ FastCDC chunks -> multiple batches!)
+        let mut big = vec![0u8; 4 * 1024 * 1024 + 512 * 1024];
+        let mut x: u64 = 0x9988_7766_5544_3322;
+        for b in &mut big {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (x >> 56) as u8;
+        }
+        fs::write(vault_a.join("clip.bin"), &big).unwrap();
+
+        // Pre-stage half the chunks on B to simulate resuming after a Wi-Fi drop!
+        let chunked = chunk_bytes(&big);
+        let half = chunked.chunks.len() / 2;
+        let stage_dir = vault_b.join(STAGE_DIR_NAME);
+        for c in &chunked.chunks[..half] {
+            let slice = &big[c.offset as usize..c.offset as usize + c.len as usize];
+            write_staged_chunk(&stage_dir, &c.hash, slice).unwrap();
+        }
+
+        let id_a = DeviceIdentity::load_or_generate(&dir_a.path().join("id.key")).unwrap();
+        let id_b = DeviceIdentity::load_or_generate(&dir_b.path().join("id.key")).unwrap();
+        let db_a = StateDb::open(&dir_a.path().join("state.db")).unwrap();
+        let db_b = StateDb::open(&dir_b.path().join("state.db")).unwrap();
+        db_a.upsert_folder("media", "Media", vault_a.to_str().unwrap(), true, "send_receive")
+            .unwrap();
+        db_b.upsert_folder("media", "Media", vault_b.to_str().unwrap(), true, "send_receive")
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let srv = tokio::spawn({
+            let db_a = db_a.clone();
+            async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                handle_incoming_session(sock, &id_a, "server", &db_a, true)
+                    .await
+                    .unwrap()
+            }
+        });
+
+        let summary = sync_with_peer(&addr, &id_b, "pc", &db_b, true)
+            .await
+            .unwrap();
+        let _ = srv.await.unwrap();
+
+        assert!(summary.trusted);
+        assert_eq!(summary.files_pulled, 1);
+        assert_eq!(summary.resumed_chunks, half, "must resume pre-staged chunks without re-transferring!");
+        assert!(summary.bytes_received < (big.len() as u64) * 3 / 4);
+        assert_eq!(fs::read(vault_b.join("clip.bin")).unwrap(), big);
+        assert!(!stage_dir.exists(), "staging directory must be cleaned after completion");
+    }
+
+    #[tokio::test]
+    async fn test_three_node_triangle_and_soft_delete_trash() {
+        let d_srv = TempDir::new().unwrap();
+        let d_pc = TempDir::new().unwrap();
+        let d_phone = TempDir::new().unwrap();
+
+        let v_srv = d_srv.path().join("vault");
+        let v_pc = d_pc.path().join("vault");
+        let v_phone = d_phone.path().join("vault");
+        fs::create_dir_all(&v_srv).unwrap();
+        fs::create_dir_all(&v_pc).unwrap();
+        fs::create_dir_all(&v_phone).unwrap();
+
+        fs::write(v_srv.join("notes.md"), b"# Notes v1").unwrap();
+        fs::write(v_srv.join("old.txt"), b"remove me later").unwrap();
+
+        let id_srv = DeviceIdentity::load_or_generate(&d_srv.path().join("id.key")).unwrap();
+        let id_pc = DeviceIdentity::load_or_generate(&d_pc.path().join("id.key")).unwrap();
+        let id_phone = DeviceIdentity::load_or_generate(&d_phone.path().join("id.key")).unwrap();
+
+        let db_srv = StateDb::open(&d_srv.path().join("state.db")).unwrap();
+        let db_pc = StateDb::open(&d_pc.path().join("state.db")).unwrap();
+        let db_phone = StateDb::open(&d_phone.path().join("state.db")).unwrap();
+
+        for (db, path) in [(&db_srv, &v_srv), (&db_pc, &v_pc), (&db_phone, &v_phone)] {
+            db.upsert_folder("notes", "Notes", path.to_str().unwrap(), true, "send_receive")
+                .unwrap();
+        }
+
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap().to_string();
+        let srv_t1 = tokio::spawn({
+            let db = db_srv.clone();
+            let id = DeviceIdentity::load_or_generate(&d_srv.path().join("id.key")).unwrap();
+            async move {
+                let (s, _) = srv_listener.accept().await.unwrap();
+                let _ = handle_incoming_session(s, &id, "omarchy-server", &db, true)
+                    .await
+                    .unwrap();
+                srv_listener
+            }
+        });
+        let r1 = sync_with_peer(&srv_addr, &id_pc, "omarchy-pc", &db_pc, true)
+            .await
+            .unwrap();
+        let srv_listener = srv_t1.await.unwrap();
+        assert!(r1.trusted);
+
+        let pc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pc_addr = pc_listener.local_addr().unwrap().to_string();
+        let pc_t1 = tokio::spawn({
+            let db = db_pc.clone();
+            let id = DeviceIdentity::load_or_generate(&d_pc.path().join("id.key")).unwrap();
+            async move {
+                let (s, _) = pc_listener.accept().await.unwrap();
+                let _ = handle_incoming_session(s, &id, "omarchy-pc", &db, true)
+                    .await
+                    .unwrap();
+                pc_listener
+            }
+        });
+        let _ = sync_with_peer(&pc_addr, &id_phone, "android-phone", &db_phone, true)
+            .await
+            .unwrap();
+        let pc_listener = pc_t1.await.unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(v_phone.join("notes.md"), b"# Notes v2 from Android").unwrap();
+        fs::remove_file(v_phone.join("old.txt")).unwrap();
+
+        let pc_t2 = tokio::spawn({
+            let db = db_pc.clone();
+            let id = DeviceIdentity::load_or_generate(&d_pc.path().join("id.key")).unwrap();
+            async move {
+                let (s, _) = pc_listener.accept().await.unwrap();
+                handle_incoming_session(s, &id, "omarchy-pc", &db, false)
+                    .await
+                    .unwrap()
+            }
+        });
+        let _ = sync_with_peer(&pc_addr, &id_phone, "android-phone", &db_phone, false)
+            .await
+            .unwrap();
+        let _ = pc_t2.await.unwrap();
+
+        let srv_t2 = tokio::spawn({
+            let db = db_srv.clone();
+            async move {
+                let (s, _) = srv_listener.accept().await.unwrap();
+                handle_incoming_session(s, &id_srv, "omarchy-server", &db, false)
+                    .await
+                    .unwrap()
+            }
+        });
+        let _ = sync_with_peer(&srv_addr, &id_pc, "omarchy-pc", &db_pc, false)
+            .await
+            .unwrap();
+        let _ = srv_t2.await.unwrap();
+
+        assert_eq!(
+            fs::read_to_string(v_srv.join("notes.md")).unwrap(),
+            "# Notes v2 from Android"
+        );
+        assert!(!v_srv.join("old.txt").exists());
+        let trash = list_trash(&db_srv).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].original_rel_path, "old.txt");
+    }
+
+    #[tokio::test]
+    async fn test_empty_folder_sync_and_delete() {
+        let d_a = tempfile::tempdir().unwrap();
+        let d_b = tempfile::tempdir().unwrap();
+        let v_a = d_a.path().join("vault");
+        let v_b = d_b.path().join("vault");
+        fs::create_dir_all(v_a.join("Projects/EmptyNested")).unwrap();
+        fs::create_dir_all(v_b.join("FromB")).unwrap();
+
+        let id_a = DeviceIdentity::load_or_generate(&d_a.path().join("id.key")).unwrap();
+        let id_b = DeviceIdentity::load_or_generate(&d_b.path().join("id.key")).unwrap();
+        let db_a = StateDb::open(&d_a.path().join("state.db")).unwrap();
+        let db_b = StateDb::open(&d_b.path().join("state.db")).unwrap();
+        db_a.upsert_folder("vault", "My Files", v_a.to_str().unwrap(), true, "send_receive").unwrap();
+        db_b.upsert_folder("vault", "My Files", v_b.to_str().unwrap(), true, "send_receive").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        // Sync 1: empty folders propagate in both directions
+        let srv1 = tokio::spawn({
+            let db = db_a.clone();
+            let id = DeviceIdentity::load_or_generate(&d_a.path().join("id.key")).unwrap();
+            async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let _ = handle_incoming_session(s, &id, "peer-a", &db, true).await.unwrap();
+                listener
+            }
+        });
+        let r1 = sync_with_peer(&addr, &id_b, "peer-b", &db_b, true).await.unwrap();
+        let listener = srv1.await.unwrap();
+        assert!(r1.trusted);
+        assert!(v_b.join("Projects/EmptyNested").is_dir());
+        assert!(v_a.join("FromB").is_dir());
+        // File count excludes empty folders
+        assert_eq!(db_a.get_folder("vault").unwrap().unwrap().file_count, 0);
+
+        // Sync 2: deleting an empty nested folder removes it cleanly on the peer
+        fs::remove_dir(v_a.join("Projects/EmptyNested")).unwrap();
+        let srv2 = tokio::spawn({
+            let db = db_a.clone();
+            async move {
+                let (s, _) = listener.accept().await.unwrap();
+                handle_incoming_session(s, &id_a, "peer-a", &db, false).await.unwrap()
+            }
+        });
+        let _ = sync_with_peer(&addr, &id_b, "peer-b", &db_b, false).await.unwrap();
+        let _ = srv2.await.unwrap();
+        assert!(!v_b.join("Projects/EmptyNested").exists());
+        assert!(v_b.join("Projects").is_dir());
+    }
+}

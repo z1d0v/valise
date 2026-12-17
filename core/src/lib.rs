@@ -1,0 +1,25 @@
+pub mod api;
+pub mod chunker;
+pub mod crypto;
+pub mod daemon;
+pub mod mdns;
+pub mod protocol;
+pub mod scanner;
+pub mod state;
+pub mod sync;
+pub mod watcher;
+pub mod wifi_direct;
+
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const DEFAULT_VAULT_ID: &str = "vault";
+pub const DEFAULT_SYNC_PORT: u16 = 47747;
+pub const DEFAULT_API_PORT: u16 = 47748;
+pub const MDNS_SERVICE_TYPE: &str = "_valise._tcp.local.";
+pub const TRASH_DIR_NAME: &str = ".valise-trash";
+pub const STAGE_DIR_NAME: &str = ".valise-stage";
+pub const TMP_PREFIX: &str = ".valise-tmp.";
+pub const BLOCK_BATCH_SIZE: usize = 32;
+pub const PAIRING_WINDOW_SECS: u64 = 120;
+pub const DISCOVERABLE_WINDOW_SECS: u64 = 180;
+pub const DIR_MARKER_HASH: &str = "__dir__";
+pub const DIR_MODE: u32 = 0o040755;

@@ -1,0 +1,464 @@
+#include "DaemonClient.h"
+
+#include <QClipboard>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QUrl>
+#include <QUrlQuery>
+
+DaemonClient::DaemonClient(const QString &apiBase, QObject *parent)
+    : QObject(parent), m_apiBase(apiBase) {
+    m_pollTimer.setInterval(1500);
+    connect(&m_pollTimer, &QTimer::timeout, this, &DaemonClient::refresh);
+    m_pollTimer.start();
+
+    m_countdownTimer.setInterval(200);
+    connect(&m_countdownTimer, &QTimer::timeout, this, [this]() {
+        if (!m_discoverable || m_discoverableDeadlineMs <= 0) {
+            m_countdownTimer.stop();
+            return;
+        }
+        const qint64 remMs = m_discoverableDeadlineMs - QDateTime::currentMSecsSinceEpoch();
+        const int remSec = remMs > 0 ? static_cast<int>((remMs + 999) / 1000) : 0;
+        if (remSec != m_discoverableExpiresIn) {
+            m_discoverableExpiresIn = remSec;
+            if (remSec <= 0) {
+                m_discoverable = false;
+                m_discoverableDeadlineMs = 0;
+                m_countdownTimer.stop();
+            }
+            emit discoverableChanged();
+        }
+    });
+
+    m_toastTimer.setSingleShot(true);
+    m_toastTimer.setInterval(3200);
+    connect(&m_toastTimer, &QTimer::timeout, this, [this]() {
+        m_toastMessage.clear();
+        emit toastChanged();
+    });
+
+    refresh();
+    refreshFiles();
+}
+
+void DaemonClient::setToast(const QString &msg) {
+    m_toastMessage = msg;
+    emit toastChanged();
+    m_toastTimer.start();
+}
+
+void DaemonClient::startLocalDaemon() {
+    QStringList candidates = {
+        QStandardPaths::findExecutable(QStringLiteral("valise")),
+        QDir::homePath() + QStringLiteral("/.local/bin/valise"),
+        QCoreApplication::applicationDirPath() + QStringLiteral("/../../core/target/release/valise"),
+        QCoreApplication::applicationDirPath() + QStringLiteral("/../../core/target/debug/valise")
+    };
+    QString bin;
+    for (const auto &c : candidates) {
+        if (!c.isEmpty() && QFileInfo::exists(c) && QFileInfo(c).isExecutable()) {
+            bin = c;
+            break;
+        }
+    }
+    if (bin.isEmpty()) {
+        setToast(QStringLiteral("Valise daemon binary not found"));
+        return;
+    }
+    if (QProcess::startDetached(bin, {QStringLiteral("daemon")})) {
+        QTimer::singleShot(700, this, [this]() {
+            refresh();
+            refreshFiles();
+        });
+    }
+}
+
+void DaemonClient::refresh() {
+    QNetworkRequest req(QUrl(m_apiBase + QStringLiteral("/api/status")));
+    auto *reply = m_nam.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            if (!m_triedAutoStart) {
+                m_triedAutoStart = true;
+                startLocalDaemon();
+            }
+            if (m_connected) {
+                m_connected = false;
+                emit stateChanged();
+            }
+            return;
+        }
+        const auto doc = QJsonDocument::fromJson(reply->readAll());
+        if (!doc.isObject()) return;
+        const auto obj = doc.object();
+
+        const bool wasConnected = m_connected;
+        m_connected = true;
+        m_deviceId = obj.value(QStringLiteral("device_id")).toString();
+        m_formattedId = obj.value(QStringLiteral("formatted_id")).toString();
+        m_deviceName = obj.value(QStringLiteral("device_name")).toString();
+        m_vaultRoot = obj.value(QStringLiteral("vault_root")).toString();
+        m_syncPort = obj.value(QStringLiteral("sync_port")).toInt(47747);
+        const bool serverDisc = obj.value(QStringLiteral("discoverable")).toBool(false);
+        const int serverExp = obj.value(QStringLiteral("discoverable_expires_in_secs")).toInt(0);
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        bool discChanged = false;
+        if (serverDisc != m_discoverable) {
+            m_discoverable = serverDisc;
+            if (serverDisc && serverExp > 0) {
+                m_discoverableExpiresIn = serverExp;
+                m_discoverableDeadlineMs = nowMs + static_cast<qint64>(serverExp) * 1000;
+                m_countdownTimer.start();
+            } else {
+                m_discoverableExpiresIn = 0;
+                m_discoverableDeadlineMs = 0;
+                m_countdownTimer.stop();
+            }
+            discChanged = true;
+        } else if (serverDisc && serverExp > 0) {
+            if (!m_countdownTimer.isActive() || qAbs(serverExp - m_discoverableExpiresIn) > 2) {
+                m_discoverableExpiresIn = serverExp;
+                m_discoverableDeadlineMs = nowMs + static_cast<qint64>(serverExp) * 1000;
+                m_countdownTimer.start();
+                discChanged = true;
+            }
+        } else if (!serverDisc && (m_discoverableExpiresIn != 0 || m_countdownTimer.isActive())) {
+            m_discoverableExpiresIn = 0;
+            m_discoverableDeadlineMs = 0;
+            m_countdownTimer.stop();
+            discChanged = true;
+        }
+        if (discChanged) {
+            emit discoverableChanged();
+        }
+
+        m_localIps.clear();
+        for (const auto &v : obj.value(QStringLiteral("local_ips")).toArray()) {
+            m_localIps.append(v.toString());
+        }
+
+        const bool wasSyncing = m_progress.value(QStringLiteral("active")).toBool();
+        m_progress = obj.value(QStringLiteral("progress")).toObject().toVariantMap();
+        const bool nowSyncing = m_progress.value(QStringLiteral("active")).toBool();
+        m_wifiDirect = obj.value(QStringLiteral("wifi_direct")).toObject().toVariantMap();
+        emit stateChanged();
+
+        bool needFilesRefresh = !wasConnected || (wasSyncing && !nowSyncing) || ((++m_pollCount % 2) == 0);
+
+        // Only emit list change signals when content actually changed (prevents Repeater from destroying buttons mid-click!)
+        const auto nextFolders = obj.value(QStringLiteral("folders")).toArray().toVariantList();
+        if (nextFolders != m_folders) {
+            m_folders = nextFolders;
+            emit foldersChanged();
+            needFilesRefresh = true;
+        }
+
+        const auto nextTrusted = obj.value(QStringLiteral("trusted_peers")).toArray().toVariantList();
+        if (nextTrusted != m_trustedPeers) {
+            m_trustedPeers = nextTrusted;
+            emit trustedPeersChanged();
+        }
+
+        // Normalize discovered_peers by ignoring volatile `last_seen` timestamps so Pair buttons stay rock-solid!
+        QVariantList nextDiscovered;
+        for (const auto &v : obj.value(QStringLiteral("discovered_peers")).toArray()) {
+            auto m = v.toObject().toVariantMap();
+            m.remove(QStringLiteral("last_seen"));
+            nextDiscovered.append(m);
+        }
+        if (nextDiscovered != m_discoveredPeers) {
+            m_discoveredPeers = nextDiscovered;
+            emit discoveredPeersChanged();
+        }
+
+        QVariantList nextPending;
+        for (const auto &v : obj.value(QStringLiteral("pending_pairs")).toArray()) {
+            auto m = v.toObject().toVariantMap();
+            m.remove(QStringLiteral("seen_at"));
+            nextPending.append(m);
+        }
+        if (nextPending != m_pendingPairs) {
+            m_pendingPairs = nextPending;
+            emit pendingPairsChanged();
+        }
+
+        const auto nextConflicts = obj.value(QStringLiteral("conflicts")).toArray().toVariantList();
+        if (nextConflicts != m_conflicts) {
+            m_conflicts = nextConflicts;
+            emit conflictsChanged();
+        }
+
+        const auto nextTrash = obj.value(QStringLiteral("trash")).toArray().toVariantList();
+        if (nextTrash != m_trash) {
+            m_trash = nextTrash;
+            emit trashChanged();
+        }
+
+        const auto nextEvents = obj.value(QStringLiteral("events")).toArray().toVariantList();
+        if (nextEvents != m_events) {
+            m_events = nextEvents;
+            emit eventsChanged();
+            needFilesRefresh = true;
+        }
+
+        if (needFilesRefresh) {
+            refreshFiles();
+        }
+    });
+}
+
+void DaemonClient::refreshFiles() {
+    QUrl url(m_apiBase + QStringLiteral("/api/files"));
+    QUrlQuery q;
+    if (!m_currentPath.isEmpty()) q.addQueryItem(QStringLiteral("path"), m_currentPath);
+    if (!m_searchQuery.trimmed().isEmpty()) q.addQueryItem(QStringLiteral("q"), m_searchQuery.trimmed());
+    url.setQuery(q);
+
+    auto *reply = m_nam.get(QNetworkRequest(url));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) return;
+        const auto doc = QJsonDocument::fromJson(reply->readAll());
+        if (!doc.isObject()) return;
+        const auto obj = doc.object();
+        const auto nextEntries = obj.value(QStringLiteral("entries")).toArray().toVariantList();
+        if (nextEntries != m_fileEntries) {
+            m_fileEntries = nextEntries;
+            emit filesChanged();
+        }
+    });
+}
+
+void DaemonClient::browsePath(const QString &relPath) {
+    m_currentPath = relPath;
+    m_searchQuery.clear();
+    emit filesChanged();
+    refreshFiles();
+}
+
+void DaemonClient::navigateUp() {
+    if (m_currentPath.isEmpty()) return;
+    const int idx = m_currentPath.lastIndexOf('/');
+    m_currentPath = (idx > 0) ? m_currentPath.left(idx) : QString();
+    emit filesChanged();
+    refreshFiles();
+}
+
+void DaemonClient::setSearchQuery(const QString &q) {
+    if (m_searchQuery == q) return;
+    m_searchQuery = q;
+    emit filesChanged();
+    refreshFiles();
+}
+
+void DaemonClient::createFolder(const QString &name) {
+    const QString clean = name.trimmed();
+    if (clean.isEmpty()) return;
+    const QString rel = m_currentPath.isEmpty() ? clean : (m_currentPath + QStringLiteral("/") + clean);
+    postJson(QStringLiteral("/api/files/mkdir"),
+             {{QStringLiteral("rel_path"), rel}},
+             QStringLiteral("Created folder ") + clean,
+             true);
+}
+
+void DaemonClient::pickAndImportFiles() {
+    const QStringList files = QFileDialog::getOpenFileNames(
+        nullptr,
+        QStringLiteral("Include Files in Valise"),
+        QDir::homePath());
+    if (files.isEmpty()) return;
+    postJson(QStringLiteral("/api/files/import"),
+             {{QStringLiteral("target_dir"), m_currentPath},
+              {QStringLiteral("source_paths"), files}},
+             QStringLiteral("Added ") + QString::number(files.size()) +
+                 (files.size() == 1 ? QStringLiteral(" file") : QStringLiteral(" files")),
+             true);
+}
+
+void DaemonClient::pickAndImportFolder() {
+    const QString dir = QFileDialog::getExistingDirectory(
+        nullptr,
+        QStringLiteral("Include Folder in Valise"),
+        QDir::homePath(),
+        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+    if (dir.isEmpty()) return;
+    postJson(QStringLiteral("/api/files/import"),
+             {{QStringLiteral("target_dir"), m_currentPath},
+              {QStringLiteral("source_paths"), QStringList{dir}}},
+             QStringLiteral("Included folder ") + QFileInfo(dir).fileName(),
+             true);
+}
+
+void DaemonClient::importUrls(const QVariantList &urls) {
+    QStringList paths;
+    for (const auto &v : urls) {
+        const QUrl u = v.toUrl().isValid() ? v.toUrl() : QUrl(v.toString());
+        const QString lp = u.isLocalFile() ? u.toLocalFile() : v.toString();
+        if (!lp.isEmpty()) paths.append(lp);
+    }
+    if (paths.isEmpty()) return;
+    postJson(QStringLiteral("/api/files/import"),
+             {{QStringLiteral("target_dir"), m_currentPath},
+              {QStringLiteral("source_paths"), paths}},
+             QStringLiteral("Added to your files"),
+             true);
+}
+
+void DaemonClient::importFolderUrl(const QString &urlStr) {
+    importUrls({urlStr});
+}
+
+void DaemonClient::deleteFile(const QString &relPath) {
+    postJson(QStringLiteral("/api/files/delete"),
+             {{QStringLiteral("rel_path"), relPath}},
+             QStringLiteral("Moved to Trash"),
+             true);
+}
+
+void DaemonClient::openDriveItem(const QString &relPath) {
+    if (m_vaultRoot.isEmpty()) return;
+    openLocalPath(QDir(m_vaultRoot).filePath(relPath));
+}
+
+QString DaemonClient::driveItemUrl(const QString &relPath) const {
+    if (m_vaultRoot.isEmpty() || relPath.isEmpty()) return QString();
+    return QUrl::fromLocalFile(QDir(m_vaultRoot).filePath(relPath)).toString();
+}
+
+void DaemonClient::openLocalPath(const QString &path) {
+    QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
+void DaemonClient::setDiscoverable(bool enabled) {
+    m_discoverable = enabled;
+    if (enabled) {
+        m_discoverableExpiresIn = 180;
+        m_discoverableDeadlineMs = QDateTime::currentMSecsSinceEpoch() + 180000;
+        m_countdownTimer.start();
+    } else {
+        m_discoverableExpiresIn = 0;
+        m_discoverableDeadlineMs = 0;
+        m_countdownTimer.stop();
+    }
+    emit discoverableChanged();
+    postJson(QStringLiteral("/api/discoverable"),
+             {{QStringLiteral("enabled"), enabled}},
+             enabled ? QStringLiteral("Discoverable on Wi-Fi for 3 minutes")
+                     : QStringLiteral("Hidden on Wi-Fi (Stealth)"));
+}
+
+void DaemonClient::postJson(const QString &endpoint, const QVariantMap &payload, const QString &successHint, bool reloadFiles) {
+    QNetworkRequest req(QUrl(m_apiBase + endpoint));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    const QByteArray body = QJsonDocument::fromVariant(payload).toJson(QJsonDocument::Compact);
+
+    auto *reply = m_nam.post(req, body);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, successHint, reloadFiles]() {
+        reply->deleteLater();
+        const auto doc = QJsonDocument::fromJson(reply->readAll());
+        if (doc.isObject() && doc.object().contains(QStringLiteral("error"))) {
+            setToast(doc.object().value(QStringLiteral("error")).toString());
+        } else if (reply->error() != QNetworkReply::NoError) {
+            setToast(QStringLiteral("Unable to reach local sync service"));
+        } else if (!successHint.isEmpty()) {
+            setToast(successHint);
+        }
+        refresh();
+        if (reloadFiles) refreshFiles();
+    });
+}
+
+void DaemonClient::syncNow() {
+    postJson(QStringLiteral("/api/sync"), {}, QStringLiteral("Sync complete"), true);
+}
+
+void DaemonClient::syncAddr(const QString &addr) {
+    postJson(QStringLiteral("/api/sync"), {{QStringLiteral("addr"), addr}}, QStringLiteral("Synced"), true);
+}
+
+void DaemonClient::pairAddr(const QString &addr) {
+    postJson(QStringLiteral("/api/peers/pair"),
+             {{QStringLiteral("addr"), addr.trimmed()}},
+             QStringLiteral("Pairing request sent — confirm on the other device"),
+             true);
+}
+
+void DaemonClient::approvePair(const QString &deviceId) {
+    postJson(QStringLiteral("/api/peers/approve"),
+             {{QStringLiteral("device_id"), deviceId}},
+             QStringLiteral("Device paired and syncing"),
+             true);
+}
+
+void DaemonClient::rejectPair(const QString &deviceId) {
+    postJson(QStringLiteral("/api/peers/reject"), {{QStringLiteral("device_id"), deviceId}});
+}
+
+void DaemonClient::removePeer(const QString &deviceId) {
+    postJson(QStringLiteral("/api/peers/remove"),
+             {{QStringLiteral("device_id"), deviceId}},
+             QStringLiteral("Device removed"));
+}
+
+void DaemonClient::resolveConflict(const QString &folderId, const QString &conflictRelPath, const QString &strategy) {
+    postJson(QStringLiteral("/api/conflicts/resolve"),
+             {{QStringLiteral("folder_id"), folderId},
+              {QStringLiteral("conflict_rel_path"), conflictRelPath},
+              {QStringLiteral("strategy"), strategy}},
+             QStringLiteral("Conflict resolved"),
+             true);
+}
+
+void DaemonClient::restoreTrash(const QString &folderId, const QString &trashId) {
+    postJson(QStringLiteral("/api/trash/restore"),
+             {{QStringLiteral("folder_id"), folderId}, {QStringLiteral("trash_id"), trashId}},
+             QStringLiteral("Restored to Files"),
+             true);
+}
+
+void DaemonClient::startWifiDirect() {
+    postJson(QStringLiteral("/api/wifi-direct/start"), {}, QStringLiteral("Direct Connect enabled"));
+}
+
+void DaemonClient::stopWifiDirect() {
+    postJson(QStringLiteral("/api/wifi-direct/stop"), {}, QStringLiteral("Direct Connect turned off"));
+}
+
+void DaemonClient::copyText(const QString &text) {
+    if (auto *cb = QGuiApplication::clipboard()) {
+        cb->setText(text);
+        setToast(QStringLiteral("Copied"));
+    }
+}
+
+QString DaemonClient::formatBytes(double bytes) const {
+    if (bytes <= 0.0) return QStringLiteral("—");
+    if (bytes < 1024.0) return QString::number(static_cast<qint64>(bytes)) + QStringLiteral(" B");
+    if (bytes < 1024.0 * 1024.0) return QString::number(bytes / 1024.0, 'f', 1) + QStringLiteral(" KB");
+    if (bytes < 1024.0 * 1024.0 * 1024.0) return QString::number(bytes / (1024.0 * 1024.0), 'f', 1) + QStringLiteral(" MB");
+    return QString::number(bytes / (1024.0 * 1024.0 * 1024.0), 'f', 2) + QStringLiteral(" GB");
+}
+
+QString DaemonClient::formatDate(double mtimeMs) const {
+    if (mtimeMs <= 0.0) return QStringLiteral("—");
+    const auto dt = QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(mtimeMs));
+    const auto today = QDate::currentDate();
+    if (dt.date() == today) return QStringLiteral("Today, ") + dt.toString(QStringLiteral("HH:mm"));
+    if (dt.date() == today.addDays(-1)) return QStringLiteral("Yesterday");
+    if (dt.date().year() == today.year()) return dt.toString(QStringLiteral("MMM d"));
+    return dt.toString(QStringLiteral("MMM d, yyyy"));
+}

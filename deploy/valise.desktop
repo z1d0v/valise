@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Valise
+GenericName=Private Pocket Vault
+Comment=Local-first encrypted LAN & Wi-Fi Direct file sync for Omarchy & Android
+Exec=valise-desktop
+Icon=valise
+Terminal=false
+Type=Application
+Categories=Utility;Network;FileTransfer;
+Keywords=sync;vault;valise;nas;files;wifi-direct;

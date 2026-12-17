@@ -1,0 +1,24 @@
+# Rust build outputs
+core/target/
+**/*.rs.bk
+
+# Qt / CMake desktop build outputs
+desktop/build/
+desktop/.qtcreator/
+
+# Android / Gradle build outputs & secrets
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore
+keystore.properties
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
