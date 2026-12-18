@@ -83,7 +83,7 @@ Build the signed, R8-minified release APK (reads version from [`VERSION`](VERSIO
 gradle -p android assembleRelease
 ```
 
-Install `android/app/build/outputs/apk/release/valise-v0.9.0.apk` on your phone, open **Pairing**, toggle **Discoverable on Wi-Fi** on one device, tap **Pair** on the other, and confirm the matching 6-digit verification code.
+Install `android/app/build/outputs/apk/release/valise-v0.9.1.apk` on your phone, open **Pairing**, toggle **Discoverable on Wi-Fi** on one device, tap **Pair** on the other, and confirm the matching 6-digit verification code.
 
 ---
 

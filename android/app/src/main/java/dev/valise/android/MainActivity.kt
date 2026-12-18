@@ -6,8 +6,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DriveFolderUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Link
@@ -40,6 +43,9 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -48,8 +54,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,8 +82,14 @@ import dev.valise.android.sync.SyncEngine
 import dev.valise.android.sync.TransferProgress
 import dev.valise.android.sync.VaultStoreApi
 import dev.valise.android.ui.BiometricLockScreen
+import dev.valise.android.ui.DarkValisePalette
 import dev.valise.android.ui.ImageViewerOverlay
+import dev.valise.android.ui.LightValisePalette
+import dev.valise.android.ui.ThemeMode
+import dev.valise.android.ui.ValiseColors
+import dev.valise.android.ui.ValiseTheme
 import dev.valise.android.ui.isImageFileName
+import dev.valise.android.ui.resolveIsDark
 import dev.valise.android.ui.triggerBiometricUnlock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -86,17 +101,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val BgDark = Color(0xFF08080A)
-private val SurfaceDark = Color(0xFF111318)
-private val SurfaceAlt = Color(0xFF181B22)
-private val Hairline = Color(0xFF232630)
-private val Accent = Color(0xFFC5A164)
-private val AccentHi = Color(0xFFDFC28C)
-private val OkGreen = Color(0xFF46C985)
-private val WarnAmber = Color(0xFFDFC28C)
-private val DangerRed = Color(0xFFE06666)
-private val TextMain = Color(0xFFEEF1F6)
-private val TextSub = Color(0xFF868C9B)
+private val BgDark: Color @Composable get() = ValiseColors.Bg
+private val SurfaceDark: Color @Composable get() = if (ValiseColors.IsDark) ValiseColors.Surface else ValiseColors.SurfaceElev
+private val SurfaceAlt: Color @Composable get() = ValiseColors.SurfaceElev
+private val Hairline: Color @Composable get() = ValiseColors.Border
+private val Accent: Color @Composable get() = ValiseColors.Gold
+private val AccentHi: Color @Composable get() = ValiseColors.GoldBright
+private val OkGreen: Color @Composable get() = ValiseColors.Green
+private val WarnAmber: Color @Composable get() = ValiseColors.GoldBright
+private val DangerRed: Color @Composable get() = ValiseColors.Danger
+private val TextMain: Color @Composable get() = ValiseColors.Ink
+private val TextSub: Color @Composable get() = ValiseColors.Muted
 
 class MainActivity : ComponentActivity() {
     private lateinit var identity: DeviceIdentity
@@ -148,16 +163,28 @@ class MainActivity : ComponentActivity() {
         requestRuntimePermissions()
 
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    background = BgDark,
-                    surface = SurfaceDark,
-                    primary = Accent,
-                    onPrimary = BgDark,
-                    onBackground = TextMain,
-                    onSurface = TextMain
-                )
-            ) {
+            var themeMode by remember {
+                mutableStateOf(ThemeMode.fromKey(prefs.getString("theme_mode", "system")))
+            }
+            val isDark = resolveIsDark(themeMode)
+
+            LaunchedEffect(isDark) {
+                if (isDark) {
+                    val darkBg = DarkValisePalette.bg.toArgb()
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.dark(darkBg),
+                        navigationBarStyle = SystemBarStyle.dark(darkBg),
+                    )
+                } else {
+                    val lightBg = LightValisePalette.bg.toArgb()
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.light(lightBg, lightBg),
+                        navigationBarStyle = SystemBarStyle.light(lightBg, lightBg),
+                    )
+                }
+            }
+
+            ValiseTheme(themeMode = themeMode) {
                 if (lockedState.value) {
                     BiometricLockScreen(
                         onRequestUnlock = {
@@ -176,7 +203,12 @@ class MainActivity : ComponentActivity() {
                         store = store,
                         syncEngine = syncEngine,
                         discovery = discovery,
-                        wifiDirect = wifiDirect
+                        wifiDirect = wifiDirect,
+                        themeMode = themeMode,
+                        onThemeModeChange = { next ->
+                            themeMode = next
+                            prefs.edit().putString("theme_mode", next.key).apply()
+                        }
                     )
                 }
             }
@@ -229,6 +261,7 @@ private fun fmtDate(ms: Long): String {
     return SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(ms))
 }
 
+@Composable
 private fun iconForItem(item: DriveBrowserItem): Pair<ImageVector, Color> {
     if (item.isDir) return Pair(Icons.Default.Folder, Accent)
     val ext = item.name.substringAfterLast('.', "").lowercase()
@@ -250,7 +283,9 @@ private fun ValiseApp(
     store: VaultStoreApi,
     syncEngine: SyncEngine,
     discovery: LanDiscoveryManager,
-    wifiDirect: WifiDirectController
+    wifiDirect: WifiDirectController,
+    themeMode: ThemeMode,
+    onThemeModeChange: (ThemeMode) -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -466,6 +501,35 @@ private fun ValiseApp(
         }
     }
 
+    // Native Android folder picker for "+ Add folder"
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val targetDir = if (currentPath.isEmpty()) vaultDir else File(vaultDir, currentPath)
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val imported = LocalStorageExporter.importFolderTreeUri(ctx, treeUri, targetDir, fileCrypto)
+                    syncEngine.primaryVaultFolder()?.let { syncEngine.scanFolder(it, selectiveCatalogOnly = true) }
+                    imported
+                }
+            }
+            refreshUi()
+            res.onSuccess { (name, count) ->
+                val summary = if (count > 0) {
+                    "Added folder $name ($count ${if (count == 1) "file" else "files"})"
+                } else {
+                    "Added folder $name"
+                }
+                showToast(summary)
+                syncAnyReachable(silent = true)
+            }.onFailure { err ->
+                showToast("Couldn't add folder: ${err.message}")
+            }
+        }
+    }
+
     LaunchedEffect(currentPath, searchQuery, searchOpen) {
         refreshUi()
     }
@@ -478,7 +542,7 @@ private fun ValiseApp(
                 FloatingActionButton(
                     onClick = { showAddSheet = true },
                     containerColor = Accent,
-                    contentColor = BgDark,
+                    contentColor = ValiseColors.OnGold,
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "Add")
@@ -486,35 +550,14 @@ private fun ValiseApp(
             }
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = SurfaceDark,
-                tonalElevation = 0.dp
-            ) {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0; refreshUi() },
-                    icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
-                    label = { Text("Files") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1; refreshUi() },
-                    icon = { Icon(Icons.Default.Sync, contentDescription = "Sync") },
-                    label = { Text("Sync") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2; refreshUi() },
-                    icon = {
-                        BadgedBox(badge = {
-                            if (pendingPairs.isNotEmpty()) Badge(containerColor = WarnAmber)
-                        }) {
-                            Icon(Icons.Default.Link, contentDescription = "Pairing")
-                        }
-                    },
-                    label = { Text("Pairing") }
-                )
-            }
+            ValiseBottomDock(
+                selectedTab = selectedTab,
+                hasPendingPairs = pendingPairs.isNotEmpty(),
+                onSelect = { tab ->
+                    selectedTab = tab
+                    refreshUi()
+                }
+            )
         }
     ) { padding ->
         Column(
@@ -604,7 +647,8 @@ private fun ValiseApp(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = if (currentPath.isEmpty()) "Files" else currentPath.substringAfterLast('/'),
-                                    fontSize = 22.sp,
+                                    fontSize = 25.sp,
+                                    letterSpacing = (-0.5).sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = TextMain,
                                     maxLines = 1,
@@ -772,7 +816,7 @@ private fun ValiseApp(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         item {
-                            Text("Sync", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
+                            Text("Sync", fontSize = 25.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.SemiBold, color = TextMain)
                         }
                         item {
                             CleanCard {
@@ -834,6 +878,47 @@ private fun ValiseApp(
                                             contentPadding = PaddingValues(0.dp)
                                         ) {
                                             Text("Clear unpinned cache", color = Accent, fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        item {
+                            CleanCard {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        "Appearance",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Accent,
+                                        fontSize = 13.sp
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(ValiseColors.Bg)
+                                            .border(1.dp, Hairline, RoundedCornerShape(14.dp))
+                                            .padding(4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        ThemeMode.entries.forEach { mode ->
+                                            val active = themeMode == mode
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(if (active) Accent else Color.Transparent)
+                                                    .clickable { onThemeModeChange(mode) }
+                                                    .padding(vertical = 9.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = mode.label,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                                    color = if (active) ValiseColors.OnGold else TextSub
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -944,7 +1029,7 @@ private fun ValiseApp(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         item {
-                            Text("Pairing", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
+                            Text("Pairing", fontSize = 25.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.SemiBold, color = TextMain)
                         }
 
                         // Incoming 1-tap approval requests (urgent top banner)
@@ -1474,9 +1559,19 @@ private fun ValiseApp(
                     }
                 )
                 SheetActionRow(
+                    icon = Icons.Default.DriveFolderUpload,
+                    title = "Add folder",
+                    subtitle = "Include an existing folder from your phone",
+                    tint = Accent,
+                    onClick = {
+                        showAddSheet = false
+                        folderPicker.launch(null)
+                    }
+                )
+                SheetActionRow(
                     icon = Icons.Default.CreateNewFolder,
                     title = "New folder",
-                    subtitle = "Create a folder here",
+                    subtitle = "Create an empty folder here",
                     tint = Accent,
                     onClick = {
                         showAddSheet = false
@@ -1546,6 +1641,75 @@ private fun SheetActionRow(
         Column {
             Text(title, color = tint, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
             Text(subtitle, color = TextSub, fontSize = 11.5.sp)
+        }
+    }
+}
+
+@Composable
+private fun ValiseBottomDock(
+    selectedTab: Int,
+    hasPendingPairs: Boolean,
+    onSelect: (Int) -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val items = listOf(
+        Triple(0, Icons.Rounded.Folder, "Files"),
+        Triple(1, Icons.Rounded.Sync, "Sync"),
+        Triple(2, Icons.Rounded.Link, "Pairing"),
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(ValiseColors.Bg)
+            .navigationBarsPadding()
+    ) {
+        HorizontalDivider(color = ValiseColors.Border, thickness = 0.75.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly
+        ) {
+            items.forEach { (idx, icon, desc) ->
+                val selected = idx == selectedTab
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelect(idx)
+                        }
+                        .padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = desc,
+                            tint = if (selected) ValiseColors.Gold else ValiseColors.Muted,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        if (idx == 2 && hasPendingPairs) {
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = 3.dp, y = (-2).dp)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(ValiseColors.GoldBright)
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(4.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) ValiseColors.Gold else Color.Transparent)
+                    )
+                }
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -95,6 +96,80 @@ object LocalStorageExporter {
             }
         } ?: throw IllegalStateException("Unable to read selected file")
         return dst
+    }
+
+    /**
+     * Recursively import an existing user-picked folder (SAF OpenDocumentTree) into Valise's
+     * encrypted self-contained Drive, preserving subfolders (including empty ones).
+     */
+    fun importFolderTreeUri(
+        context: Context,
+        treeUri: Uri,
+        targetParentDir: File,
+        fileCrypto: EncryptedFileStore? = null
+    ): Pair<String, Int> {
+        val resolver = context.contentResolver
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+
+        var rootName = rootDocId.substringAfterLast(':').substringAfterLast('/').ifBlank {
+            "folder_${System.currentTimeMillis()}"
+        }
+        resolver.query(
+            rootDocUri,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                val n = c.getString(0)
+                if (!n.isNullOrBlank()) rootName = n
+            }
+        }
+
+        val safeRootName = rootName.replace('/', '_').replace('\\', '_').trim().ifBlank { "Folder" }
+        val rootDest = File(targetParentDir, safeRootName).apply { mkdirs() }
+        var filesImported = 0
+
+        fun walk(parentDocId: String, destDir: File) {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            )
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val childId = cursor.getString(0) ?: continue
+                    val rawName = cursor.getString(1) ?: continue
+                    val mime = cursor.getString(2) ?: ""
+                    val safeName = rawName.replace('/', '_').replace('\\', '_').trim()
+                    if (safeName.isEmpty() || safeName == "." || safeName == "..") continue
+
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        val subDir = File(destDir, safeName).apply { mkdirs() }
+                        walk(childId, subDir)
+                    } else {
+                        val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                        val dstFile = File(destDir, safeName)
+                        runCatching {
+                            resolver.openInputStream(childUri)?.use { input ->
+                                if (fileCrypto != null) {
+                                    fileCrypto.writeEncryptedFromStream(input, dstFile)
+                                } else {
+                                    dstFile.outputStream().use { out -> input.copyTo(out) }
+                                }
+                                filesImported++
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        walk(rootDocId, rootDest)
+        return Pair(safeRootName, filesImported)
     }
 
     private fun prepareReadableTemp(

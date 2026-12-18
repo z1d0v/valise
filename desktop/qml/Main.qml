@@ -98,7 +98,7 @@ ApplicationWindow {
             text: parent.text
             font: parent.font
             color: parent.primary || parent.positive
-                   ? Theme.background
+                   ? Theme.onAccent
                    : (parent.danger ? Theme.danger : Theme.foreground)
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
@@ -749,6 +749,67 @@ ApplicationWindow {
                                 font.pixelSize: 13
                                 elide: Text.ElideMiddle
                                 Layout.fillWidth: true
+                            }
+                        }
+                    }
+
+                    // Appearance Mode Card (System / OLED Dark / Washi Light)
+                    CleanCard {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 28
+                        Layout.rightMargin: 28
+                        Layout.preferredHeight: appRow.implicitHeight + 32
+                        implicitHeight: appRow.implicitHeight + 32
+                        RowLayout {
+                            id: appRow
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 16
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text { text: "Appearance"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold }
+                                Text { text: "Follow Omarchy system theme, or switch between OLED Dark and Washi Light."; color: Theme.muted; font.pixelSize: 12 }
+                            }
+                            Rectangle {
+                                radius: 10
+                                color: Theme.background
+                                border.width: 1
+                                border.color: Theme.border
+                                implicitWidth: themeSeg.implicitWidth + 8
+                                implicitHeight: 36
+                                RowLayout {
+                                    id: themeSeg
+                                    anchors.centerIn: parent
+                                    spacing: 4
+                                    Repeater {
+                                        model: [
+                                            { key: "system", label: "System" },
+                                            { key: "dark", label: "Dark" },
+                                            { key: "light", label: "Light" }
+                                        ]
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            property bool active: Theme.themeMode === modelData.key
+                                            radius: 7
+                                            color: active ? Theme.accent : "transparent"
+                                            implicitWidth: 68
+                                            implicitHeight: 28
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: modelData.label
+                                                color: active ? Theme.onAccent : Theme.muted
+                                                font.pixelSize: 12
+                                                font.weight: active ? Font.DemiBold : Font.Medium
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: Theme.setThemeMode(modelData.key)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

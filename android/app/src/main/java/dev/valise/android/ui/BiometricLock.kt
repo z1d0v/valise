@@ -16,16 +16,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.valise.android.R
-
-private val LockObsidian = Color(0xFF08080A)
-private val LockGold = Color(0xFFC5A164)
-private val LockSub = Color(0xFF868C9B)
 
 fun triggerBiometricUnlock(
     context: Context,
@@ -81,7 +76,7 @@ fun BiometricLockScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(LockObsidian),
+            .background(ValiseColors.Bg),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -96,22 +91,22 @@ fun BiometricLockScreen(
             )
             Text(
                 text = "V A L I S E",
-                color = LockGold,
+                color = ValiseColors.Gold,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 letterSpacing = 4.sp
             )
             Text(
                 text = "Your private pocket vault is locked",
-                color = LockSub,
+                color = ValiseColors.Muted,
                 fontSize = 13.sp
             )
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = onRequestUnlock,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = LockGold,
-                    contentColor = LockObsidian
+                    containerColor = ValiseColors.Gold,
+                    contentColor = ValiseColors.OnGold
                 ),
                 shape = RoundedCornerShape(10.dp)
             ) {
