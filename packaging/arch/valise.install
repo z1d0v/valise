@@ -1,0 +1,23 @@
+post_install() {
+  cat <<'EOF'
+==> Valise installed!
+  Enable and start the background sync daemon for your user:
+    systemctl --user daemon-reload
+    systemctl --user enable --now valise.service
+
+  If you use ufw, allow LAN sync & mDNS discovery:
+    sudo ufw allow 47747/tcp comment "Valise encrypted sync"
+    sudo ufw allow 5353/udp comment "mDNS discovery"
+
+  Tip: If you previously installed to ~/.local/bin/valise, remove those local
+  copies and ~/.config/systemd/user/valise.service so pacman's /usr/bin/valise
+  is used cleanly.
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Valise upgraded! Restart the user daemon to pick up the new version:
+    systemctl --user daemon-reload && systemctl --user restart valise.service
+EOF
+}

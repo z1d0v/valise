@@ -44,10 +44,22 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Omarchy PC (Daemon + Desktop App)
+### 1. Arch / Omarchy Package (Recommended)
+
+Valise ships a split Arch/Omarchy [`PKGBUILD`](packaging/arch/PKGBUILD) that builds two clean `pacman` packages:
+- **`valise`** — headless Rust daemon, CLI, and `systemd --user` unit (`/usr/lib/systemd/user/valise.service`) with zero GUI dependencies (ideal for home servers).
+- **`valise-desktop`** — native Qt 6 desktop app, icon, and launcher entry.
 
 ```bash
-./scripts/install-omarchy.sh
+cd packaging/arch
+makepkg -s
+
+# On Omarchy PC (daemon + desktop app):
+sudo pacman -U valise-*.pkg.tar.zst valise-desktop-*.pkg.tar.zst
+
+# On a headless Omarchy Server (daemon only):
+sudo pacman -U valise-*.pkg.tar.zst
+
 systemctl --user daemon-reload
 systemctl --user enable --now valise.service
 ```
@@ -61,14 +73,10 @@ sudo ufw allow 5353/udp comment "mDNS discovery"
 
 Launch **Valise** from your app launcher (or run `valise-desktop`). Your synced folder defaults to `~/Valise`.
 
-### 2. Omarchy Home Server (Headless Daemon Only)
+### 2. Local User Install (Without `pacman`)
 
 ```bash
-cargo build --release --manifest-path core/Cargo.toml
-install -m 755 core/target/release/valise ~/.local/bin/valise
-install -m 644 deploy/valise.service ~/.config/systemd/user/valise.service
-systemctl --user daemon-reload
-systemctl --user enable --now valise.service
+./scripts/install-omarchy.sh
 ```
 
 ### 3. Android Phone

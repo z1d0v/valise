@@ -1,0 +1,83 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+pkgbase=valise
+pkgname=('valise' 'valise-desktop')
+pkgver=0.9.1
+pkgrel=1
+arch=('x86_64')
+url="https://github.com/z1d0v/valise"
+license=('MIT')
+options=('!lto' '!debug')
+makedepends=(
+  'cargo'
+  'cmake'
+  'gcc'
+  'ninja'
+  'pkgconf'
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-svg'
+  'sqlite'
+)
+source=("${pkgbase}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('1244904decfb7c6d358009a8634adbac129b04a02a0b9b6c355ad2a31c2b5f5f')
+
+prepare() {
+  cd "${srcdir}/${pkgbase}-${pkgver}/core"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="${srcdir}/${pkgbase}-${pkgver}/core/target"
+
+  cargo build --frozen --release --manifest-path core/Cargo.toml
+
+  cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build desktop/build
+}
+
+check() {
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="${srcdir}/${pkgbase}-${pkgver}/core/target"
+  cargo test --frozen --manifest-path core/Cargo.toml
+}
+
+package_valise() {
+  pkgdesc="Private, local-first LAN & Wi-Fi Direct encrypted pocket vault daemon and CLI"
+  depends=('gcc-libs' 'glibc' 'sqlite')
+  optdepends=(
+    'avahi: automatic LAN peer discovery via system Avahi daemon'
+    'networkmanager: routerless Direct Connect Wi-Fi AP mode'
+    'valise-desktop: native Qt 6 desktop client'
+  )
+  install=valise.install
+
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  install -Dm755 "core/target/release/valise" "${pkgdir}/usr/bin/valise"
+  sed 's|%h/.local/bin/valise|/usr/bin/valise|g' deploy/valise.service \
+    > "${srcdir}/valise.service"
+  install -Dm644 "${srcdir}/valise.service" "${pkgdir}/usr/lib/systemd/user/valise.service"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}
+
+package_valise-desktop() {
+  pkgdesc="Native Qt 6 desktop client for Valise private pocket vault"
+  depends=(
+    "valise=${pkgver}-${pkgrel}"
+    'gcc-libs'
+    'glibc'
+    'qt6-base'
+    'qt6-declarative'
+    'qt6-svg'
+  )
+
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  install -Dm755 "desktop/build/valise-desktop" "${pkgdir}/usr/bin/valise-desktop"
+  install -Dm644 "deploy/valise.desktop" "${pkgdir}/usr/share/applications/valise.desktop"
+  install -Dm644 "assets/valise-logo.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/valise.svg"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

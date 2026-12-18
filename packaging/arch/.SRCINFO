@@ -1,0 +1,38 @@
+pkgbase = valise
+	pkgver = 0.9.1
+	pkgrel = 1
+	url = https://github.com/z1d0v/valise
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	makedepends = cmake
+	makedepends = gcc
+	makedepends = ninja
+	makedepends = pkgconf
+	makedepends = qt6-base
+	makedepends = qt6-declarative
+	makedepends = qt6-svg
+	makedepends = sqlite
+	options = !lto
+	options = !debug
+	source = valise-0.9.1.tar.gz::https://github.com/z1d0v/valise/archive/refs/tags/v0.9.1.tar.gz
+	sha256sums = 1244904decfb7c6d358009a8634adbac129b04a02a0b9b6c355ad2a31c2b5f5f
+
+pkgname = valise
+	pkgdesc = Private, local-first LAN & Wi-Fi Direct encrypted pocket vault daemon and CLI
+	install = valise.install
+	depends = gcc-libs
+	depends = glibc
+	depends = sqlite
+	optdepends = avahi: automatic LAN peer discovery via system Avahi daemon
+	optdepends = networkmanager: routerless Direct Connect Wi-Fi AP mode
+	optdepends = valise-desktop: native Qt 6 desktop client
+
+pkgname = valise-desktop
+	pkgdesc = Native Qt 6 desktop client for Valise private pocket vault
+	depends = valise=0.9.1-1
+	depends = gcc-libs
+	depends = glibc
+	depends = qt6-base
+	depends = qt6-declarative
+	depends = qt6-svg
