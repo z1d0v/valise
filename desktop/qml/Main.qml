@@ -444,7 +444,7 @@ ApplicationWindow {
                 // Ambient Proton-Drive-style Sync Status & Vault Footer
                 ColumnLayout {
                     id: sidebarFooter
-                    readonly property string healthState: Daemon.syncHealth.state || (Daemon.trustedPeers.length === 0 ? "unpaired" : "offline")
+                    readonly property string healthState: Daemon.syncHealth.state || (Daemon.trustedPeers.length === 0 ? "unpaired" : "idle")
                     readonly property bool isSyncing: healthState === "syncing" || !!Daemon.progress.active
                     readonly property bool isPending: healthState === "pending"
                     readonly property bool isSynced: healthState === "synced"
@@ -675,7 +675,7 @@ ApplicationWindow {
                                         width: 18
                                         height: 18
                                         anchors.verticalCenter: parent.verticalCenter
-                                        readonly property string healthState: Daemon.syncHealth.state || (Daemon.trustedPeers.length === 0 ? "unpaired" : "offline")
+                                        readonly property string healthState: Daemon.syncHealth.state || (Daemon.trustedPeers.length === 0 ? "unpaired" : "idle")
                                         readonly property int syncedCount: Number(Daemon.syncHealth.synced_peers || 0)
                                         readonly property int totalCount: Number(Daemon.syncHealth.total_peers || Daemon.trustedPeers.length)
                                         readonly property bool isSyncing: healthState === "syncing" || !!Daemon.progress.active
@@ -1679,7 +1679,7 @@ ApplicationWindow {
                                                     Text {
                                                         id: onLbl
                                                         anchors.centerIn: parent
-                                                        text: "Online"
+                                                        text: "Nearby"
                                                         color: Theme.success
                                                         font.pixelSize: 10
                                                         font.weight: Font.DemiBold

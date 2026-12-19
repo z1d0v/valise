@@ -17,8 +17,8 @@ use tokio::net::TcpStream;
 
 use crate::PROTOCOL_VERSION;
 
-/// Maximum plaintext or ciphertext frame size (4 MiB).
-pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum plaintext or ciphertext frame size (8 MiB).
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const FRAME_TYPE_CONTROL: u8 = 0x01;
 pub const FRAME_TYPE_BLOCK: u8 = 0x02;
 

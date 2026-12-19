@@ -129,6 +129,20 @@ impl FileRecord {
             modified_by: self.modified_by.clone(),
         }
     }
+
+    pub fn to_wire_meta(&self) -> FileEntryWire {
+        FileEntryWire {
+            rel_path: self.rel_path.clone(),
+            size: self.size,
+            mtime_ms: self.mtime_ms,
+            mode: self.mode,
+            deleted: self.deleted,
+            file_hash: self.file_hash.clone(),
+            chunks: Vec::new(),
+            version: self.version.clone(),
+            modified_by: self.modified_by.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,6 +549,70 @@ impl StateDb {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Lightweight metadata listing that skips selecting/deserializing `chunks_json`.
+    /// Essential for huge vaults so scans, `/api/status`, and catalog sync stay < 2 ms and low RAM.
+    pub fn list_files_meta(&self, folder_id: &str) -> Result<Vec<FileRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, rel_path, size, mtime_ms, mode, deleted, file_hash, version_json, modified_by, updated_at
+             FROM files WHERE folder_id = ?1 ORDER BY rel_path",
+        )?;
+        let rows = stmt.query_map(params![folder_id], |row| {
+            let version_json: String = row.get(7)?;
+            Ok(FileRecord {
+                folder_id: row.get(0)?,
+                rel_path: row.get(1)?,
+                size: row.get::<_, i64>(2)? as u64,
+                mtime_ms: row.get(3)?,
+                mode: row.get::<_, i64>(4)? as u32,
+                deleted: row.get::<_, i32>(5)? != 0,
+                file_hash: row.get(6)?,
+                chunks: Vec::new(),
+                version: serde_json::from_str(&version_json).unwrap_or_else(|_| BTreeMap::new()),
+                modified_by: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch only the chunk list for a single file via indexed primary-key lookup.
+    pub fn get_file_chunks(&self, folder_id: &str, rel_path: &str) -> Result<Vec<ChunkMeta>> {
+        let conn = self.conn.lock().unwrap();
+        let chunks_json: Option<String> = conn
+            .query_row(
+                "SELECT chunks_json FROM files WHERE folder_id = ?1 AND rel_path = ?2 AND deleted = 0",
+                params![folder_id, rel_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(chunks_json
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default())
+    }
+
+    /// Update only version vector metadata for an existing file without touching `chunks_json`.
+    pub fn update_file_version(
+        &self,
+        folder_id: &str,
+        rel_path: &str,
+        version: &VersionVector,
+        modified_by: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let version_json = serde_json::to_string(version)?;
+        conn.execute(
+            "UPDATE files SET version_json = ?1, modified_by = ?2, updated_at = ?3
+             WHERE folder_id = ?4 AND rel_path = ?5",
+            params![version_json, modified_by, now_ms(), folder_id, rel_path],
+        )?;
+        Ok(())
     }
 
     pub fn get_file(&self, folder_id: &str, rel_path: &str) -> Result<Option<FileRecord>> {

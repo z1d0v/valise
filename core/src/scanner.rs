@@ -450,7 +450,7 @@ pub fn scan_folder(db: &StateDb, folder: &FolderRecord, device_id: &str) -> Resu
 
     let patterns = load_ignore_patterns(&root);
     let existing: HashMap<String, FileRecord> = db
-        .list_files(&folder.folder_id)?
+        .list_files_meta(&folder.folder_id)?
         .into_iter()
         .map(|r| (r.rel_path.clone(), r))
         .collect();
@@ -610,7 +610,7 @@ pub fn list_conflicts(db: &StateDb) -> Result<Vec<ConflictItem>> {
     let mut out = Vec::new();
     for folder in db.list_folders()? {
         let root = PathBuf::from(&folder.local_path);
-        let files = db.list_files(&folder.folder_id)?;
+        let files = db.list_files_meta(&folder.folder_id)?;
         let by_path: HashMap<&str, &FileRecord> = files
             .iter()
             .filter(|f| !f.deleted)

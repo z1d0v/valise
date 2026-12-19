@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::net::TcpStream;
 
-use crate::chunker::read_chunk_slice;
+use crate::chunker::{read_chunk_slice, ChunkMeta};
 use crate::crypto::{
     handshake_client, handshake_server, DeviceIdentity, EncryptedStream, PeerHandshakeInfo,
     FRAME_TYPE_BLOCK, FRAME_TYPE_CONTROL,
@@ -23,7 +23,10 @@ use crate::state::{
     compare_vv, increment_vv, merge_vv, now_ms, FileRecord, FolderRecord, PendingPair, StateDb,
     TrustedPeer, VvOrdering,
 };
-use crate::{BLOCK_BATCH_SIZE, DIR_MARKER_HASH, DIR_MODE, STAGE_DIR_NAME, TMP_PREFIX, TRASH_DIR_NAME};
+use crate::{
+    BLOCK_BATCH_SIZE, CHUNK_LIST_BATCH_SIZE, DIR_MARKER_HASH, DIR_MODE, INDEX_BATCH_SIZE,
+    STAGE_DIR_NAME, TMP_PREFIX, TRASH_DIR_NAME,
+};
 
 fn is_dir_wire(entry: &FileEntryWire) -> bool {
     entry.file_hash == DIR_MARKER_HASH || (entry.mode & 0o170000) == 0o040000
@@ -295,14 +298,41 @@ async fn run_pull_phase(
     let started_at = Instant::now();
 
     for folder in shared_folders {
-        let remote_entries = match recv_ctrl(stream).await? {
-            ControlMsg::FolderIndex { folder_id, entries } if folder_id == folder.folder_id => {
-                entries
+        // 1. Receive lightweight catalog metadata in bounded batches (chunks omitted)
+        let mut remote_entries: Vec<FileEntryWire> = Vec::new();
+        loop {
+            match recv_ctrl(stream).await? {
+                ControlMsg::FolderIndex {
+                    folder_id,
+                    entries,
+                    has_more,
+                } if folder_id == folder.folder_id => {
+                    remote_entries.extend(entries);
+                    if !has_more {
+                        break;
+                    }
+                }
+                other => bail!(
+                    "expected FolderIndex for {}, got {:?}",
+                    folder.folder_id,
+                    other
+                ),
             }
-            other => bail!("expected FolderIndex for {}, got {:?}", folder.folder_id, other),
-        };
+        }
 
         if folder.sync_mode == "send_only" {
+            send_ctrl(
+                stream,
+                &ControlMsg::RequestFileChunks {
+                    folder_id: folder.folder_id.clone(),
+                    rel_paths: Vec::new(),
+                },
+            )
+            .await?;
+            match recv_ctrl(stream).await? {
+                ControlMsg::FileChunksComplete { .. } => {}
+                other => bail!("expected FileChunksComplete, got {:?}", other),
+            }
             send_ctrl(
                 stream,
                 &ControlMsg::RequestBlocks {
@@ -315,42 +345,57 @@ async fn run_pull_phase(
             continue;
         }
 
+        // Load lightweight metadata only — never deserializes chunks_json unless a download is needed
         let local_map: HashMap<String, FileRecord> = db
-            .list_files(&folder.folder_id)?
+            .list_files_meta(&folder.folder_id)?
             .into_iter()
             .map(|r| (r.rel_path.clone(), r))
             .collect();
-        let local_chunks = build_chunk_index(db, &folder.folder_id)?;
         let root = PathBuf::from(&folder.local_path);
         let stage_dir = root.join(STAGE_DIR_NAME);
 
+        // Exact content-hash index of existing local files (instant local copy for renames/moves!)
+        let mut local_by_hash: HashMap<String, String> = HashMap::new();
+        for rec in local_map.values() {
+            if !rec.deleted
+                && rec.file_hash != DIR_MARKER_HASH
+                && !rec.file_hash.is_empty()
+                && !local_by_hash.contains_key(&rec.file_hash)
+            {
+                if let Ok(safe) = validate_safe_rel_path(&rec.rel_path) {
+                    if root.join(safe).is_file() {
+                        local_by_hash.insert(rec.file_hash.clone(), rec.rel_path.clone());
+                    }
+                }
+            }
+        }
+
         enum Action {
-            PullLive(FileEntryWire, Option<FileRecord>, bool),
+            PullLive(FileEntryWire, Option<FileRecord>, bool, Option<String>), // optional local_copy_src_rel
             ApplyDelete(FileEntryWire),
-            MergeMetadataOnly(FileRecord),
+            InsertTombstone(FileRecord),
+            UpdateVersionOnly(String, crate::protocol::VersionVector, String),
         }
 
         let mut actions = Vec::new();
-        let mut needed_hashes: Vec<String> = Vec::new();
-        let mut needed_seen: HashSet<String> = HashSet::new();
-        let mut bytes_total = 0u64;
-        let mut live_files_total = 0usize;
+        let mut need_chunks_paths: Vec<String> = Vec::new();
+        let mut need_chunks_seen: HashSet<String> = HashSet::new();
 
-        let mut collect_needed = |remote: &FileEntryWire| {
-            live_files_total += 1;
-            for c in &remote.chunks {
-                if local_chunks.contains_key(&c.hash) {
-                    continue;
-                }
-                if has_valid_staged_chunk(&stage_dir, &c.hash, c.len) {
-                    resumed_chunks += 1;
-                    continue;
-                }
-                if needed_seen.insert(c.hash.clone()) {
-                    needed_hashes.push(c.hash.clone());
-                    bytes_total += c.len as u64;
+        let mut queue_pull = |remote: FileEntryWire,
+                              existing: Option<FileRecord>,
+                              is_conflict: bool,
+                              actions: &mut Vec<Action>| {
+            let local_copy = if !is_dir_wire(&remote) && remote.size > 0 {
+                local_by_hash.get(&remote.file_hash).cloned()
+            } else {
+                None
+            };
+            if !is_dir_wire(&remote) && remote.size > 0 && local_copy.is_none() {
+                if need_chunks_seen.insert(remote.rel_path.clone()) {
+                    need_chunks_paths.push(remote.rel_path.clone());
                 }
             }
+            actions.push(Action::PullLive(remote, existing, is_conflict, local_copy));
         };
 
         for remote in remote_entries {
@@ -360,7 +405,7 @@ async fn run_pull_phase(
             match local_map.get(&remote.rel_path) {
                 None => {
                     if remote.deleted {
-                        actions.push(Action::MergeMetadataOnly(FileRecord {
+                        actions.push(Action::InsertTombstone(FileRecord {
                             folder_id: folder.folder_id.clone(),
                             rel_path: remote.rel_path,
                             size: 0,
@@ -374,18 +419,18 @@ async fn run_pull_phase(
                             updated_at: now_ms(),
                         }));
                     } else {
-                        collect_needed(&remote);
-                        actions.push(Action::PullLive(remote, None, false));
+                        queue_pull(remote, None, false, &mut actions);
                     }
                 }
                 Some(local) => {
                     if local.deleted == remote.deleted && local.file_hash == remote.file_hash {
                         let merged = merge_vv(&local.version, &remote.version);
                         if merged != local.version {
-                            let mut updated = local.clone();
-                            updated.version = merged;
-                            updated.updated_at = now_ms();
-                            actions.push(Action::MergeMetadataOnly(updated));
+                            actions.push(Action::UpdateVersionOnly(
+                                local.rel_path.clone(),
+                                merged,
+                                local.modified_by.clone(),
+                            ));
                         }
                         continue;
                     }
@@ -396,27 +441,91 @@ async fn run_pull_phase(
                             if remote.deleted {
                                 actions.push(Action::ApplyDelete(remote));
                             } else {
-                                collect_needed(&remote);
-                                actions.push(Action::PullLive(remote, Some(local.clone()), false));
+                                queue_pull(remote, Some(local.clone()), false, &mut actions);
                             }
                         }
                         VvOrdering::Concurrent => {
                             if local.deleted && !remote.deleted {
-                                collect_needed(&remote);
-                                actions.push(Action::PullLive(remote, Some(local.clone()), false));
+                                queue_pull(remote, Some(local.clone()), false, &mut actions);
                             } else if !local.deleted && remote.deleted {
-                                let mut kept = local.clone();
-                                kept.version = increment_vv(
+                                let next_v = increment_vv(
                                     &merge_vv(&local.version, &remote.version),
                                     local_device_id,
                                 );
-                                kept.modified_by = local_device_id.to_string();
-                                kept.updated_at = now_ms();
-                                actions.push(Action::MergeMetadataOnly(kept));
+                                actions.push(Action::UpdateVersionOnly(
+                                    local.rel_path.clone(),
+                                    next_v,
+                                    local_device_id.to_string(),
+                                ));
                             } else {
-                                collect_needed(&remote);
-                                actions.push(Action::PullLive(remote, Some(local.clone()), true));
+                                queue_pull(remote, Some(local.clone()), true, &mut actions);
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Lazily fetch chunk lists ONLY for files we genuinely need to download over the wire
+        send_ctrl(
+            stream,
+            &ControlMsg::RequestFileChunks {
+                folder_id: folder.folder_id.clone(),
+                rel_paths: need_chunks_paths.clone(),
+            },
+        )
+        .await?;
+
+        let mut remote_chunks_map: HashMap<String, Vec<ChunkMeta>> = HashMap::new();
+        loop {
+            match recv_ctrl(stream).await? {
+                ControlMsg::FileChunks {
+                    folder_id,
+                    rel_path,
+                    chunks,
+                } if folder_id == folder.folder_id => {
+                    remote_chunks_map.entry(rel_path).or_default().extend(chunks);
+                }
+                ControlMsg::FileChunksComplete { folder_id } if folder_id == folder.folder_id => {
+                    break;
+                }
+                ControlMsg::Error { message } => bail!("peer chunk list error: {message}"),
+                other => bail!("expected FileChunks or FileChunksComplete, got {:?}", other),
+            }
+        }
+
+        // Attach received chunk lists and build local_chunks ONLY if we have wire downloads
+        let local_chunks: HashMap<String, (String, ChunkMeta)> = if need_chunks_paths.is_empty() {
+            HashMap::new()
+        } else {
+            build_chunk_index(db, &folder.folder_id)?
+        };
+
+        let mut needed_hashes: Vec<String> = Vec::new();
+        let mut needed_seen: HashSet<String> = HashSet::new();
+        let mut bytes_total = 0u64;
+        let mut live_files_total = 0usize;
+
+        for action in &mut actions {
+            if let Action::PullLive(remote, _, _, local_copy_src) = action {
+                if !is_dir_wire(remote) {
+                    live_files_total += 1;
+                }
+                if !is_dir_wire(remote) && remote.size > 0 && local_copy_src.is_none() {
+                    if let Some(ch) = remote_chunks_map.remove(&remote.rel_path) {
+                        remote.chunks = ch;
+                    }
+                    for c in &remote.chunks {
+                        if local_chunks.contains_key(&c.hash) {
+                            continue;
+                        }
+                        if has_valid_staged_chunk(&stage_dir, &c.hash, c.len) {
+                            resumed_chunks += 1;
+                            continue;
+                        }
+                        if needed_seen.insert(c.hash.clone()) {
+                            needed_hashes.push(c.hash.clone());
+                            bytes_total += c.len as u64;
                         }
                     }
                 }
@@ -501,13 +610,16 @@ async fn run_pull_phase(
         let mut delete_actions: Vec<FileEntryWire> = Vec::new();
         for action in actions {
             match action {
-                Action::MergeMetadataOnly(rec) => {
+                Action::InsertTombstone(rec) => {
                     db.upsert_file(&rec)?;
+                }
+                Action::UpdateVersionOnly(rel, ver, mod_by) => {
+                    db.update_file_version(&folder.folder_id, &rel, &ver, &mod_by)?;
                 }
                 Action::ApplyDelete(remote) => {
                     delete_actions.push(remote);
                 }
-                Action::PullLive(remote, existing_local, is_conflict) => {
+                Action::PullLive(remote, existing_local, is_conflict, local_copy_src) => {
                     if is_dir_wire(&remote) {
                         let dst_path = root.join(validate_safe_rel_path(&remote.rel_path)?);
                         fs::create_dir_all(&dst_path)?;
@@ -553,6 +665,8 @@ async fn run_pull_phase(
                             }
                             let mut conflict_rec = local.clone();
                             conflict_rec.rel_path = conflict_rel.clone();
+                            conflict_rec.chunks =
+                                db.get_file_chunks(&folder.folder_id, &local.rel_path)?;
                             conflict_rec.version = {
                                 let mut v = std::collections::BTreeMap::new();
                                 v.insert(local_device_id.to_string(), 1u64);
@@ -572,14 +686,16 @@ async fn run_pull_phase(
                             );
                             remote.rel_path.clone()
                         } else {
-                            let mut kept = local.clone();
-                            kept.version = increment_vv(
+                            let kept_v = increment_vv(
                                 &merge_vv(&local.version, &remote.version),
                                 local_device_id,
                             );
-                            kept.modified_by = local_device_id.to_string();
-                            kept.updated_at = now_ms();
-                            db.upsert_file(&kept)?;
+                            db.update_file_version(
+                                &folder.folder_id,
+                                &local.rel_path,
+                                &kept_v,
+                                local_device_id,
+                            )?;
 
                             let conflict_rel =
                                 make_conflict_rel_path(&remote.rel_path, &remote.modified_by);
@@ -624,28 +740,37 @@ async fn run_pull_phase(
                     let tmp_name = format!("{}{}", TMP_PREFIX, uuid::Uuid::new_v4().simple());
                     let tmp_path = dst_path.parent().unwrap_or(&root).join(tmp_name);
 
-                    let mut out = File::create(&tmp_path).with_context(|| {
-                        format!("failed creating temp file {}", tmp_path.display())
-                    })?;
-                    let mut full_hasher = DigestContext::new(&SHA256);
-                    for c in &remote.chunks {
-                        let chunk_bytes = get_chunk(&c.hash)?;
-                        full_hasher.update(&chunk_bytes);
-                        out.write_all(&chunk_bytes)?;
-                    }
-                    out.sync_all()?;
-                    drop(out);
+                    let final_chunks = if let Some(ref src_rel) = local_copy_src {
+                        let src_path = root.join(validate_safe_rel_path(src_rel)?);
+                        fs::copy(&src_path, &tmp_path).with_context(|| {
+                            format!("failed local dedup copy from {}", src_path.display())
+                        })?;
+                        db.get_file_chunks(&folder.folder_id, src_rel)?
+                    } else {
+                        let mut out = File::create(&tmp_path).with_context(|| {
+                            format!("failed creating temp file {}", tmp_path.display())
+                        })?;
+                        let mut full_hasher = DigestContext::new(&SHA256);
+                        for c in &remote.chunks {
+                            let chunk_bytes = get_chunk(&c.hash)?;
+                            full_hasher.update(&chunk_bytes);
+                            out.write_all(&chunk_bytes)?;
+                        }
+                        out.sync_all()?;
+                        drop(out);
 
-                    let assembled_hash = hex::encode(full_hasher.finish().as_ref());
-                    if assembled_hash != remote.file_hash {
-                        let _ = fs::remove_file(&tmp_path);
-                        bail!(
-                            "integrity mismatch assembling {}: expected {}, got {}",
-                            target_rel,
-                            remote.file_hash,
-                            assembled_hash
-                        );
-                    }
+                        let assembled_hash = hex::encode(full_hasher.finish().as_ref());
+                        if assembled_hash != remote.file_hash {
+                            let _ = fs::remove_file(&tmp_path);
+                            bail!(
+                                "integrity mismatch assembling {}: expected {}, got {}",
+                                target_rel,
+                                remote.file_hash,
+                                assembled_hash
+                            );
+                        }
+                        remote.chunks
+                    };
 
                     set_file_mtime(&tmp_path, remote.mtime_ms);
                     #[cfg(unix)]
@@ -679,7 +804,7 @@ async fn run_pull_phase(
                         mode: remote.mode,
                         deleted: false,
                         file_hash: remote.file_hash,
-                        chunks: remote.chunks,
+                        chunks: final_chunks,
                         version: final_version,
                         modified_by: remote.modified_by,
                         updated_at: now_ms(),
@@ -770,24 +895,79 @@ async fn run_push_phase(
         let entries: Vec<FileEntryWire> = if folder.sync_mode == "receive_only" {
             Vec::new()
         } else {
-            db.list_files(&folder.folder_id)?
+            db.list_files_meta(&folder.folder_id)?
                 .into_iter()
-                .map(|r| r.to_wire())
+                .map(|r| r.to_wire_meta())
                 .collect()
         };
 
+        // 1. Stream lightweight catalog metadata in bounded frames (never exceeds MAX_FRAME_BYTES)
+        if entries.is_empty() {
+            send_ctrl(
+                stream,
+                &ControlMsg::FolderIndex {
+                    folder_id: folder.folder_id.clone(),
+                    entries: Vec::new(),
+                    has_more: false,
+                },
+            )
+            .await?;
+        } else {
+            let total_batches = entries.len().div_ceil(INDEX_BATCH_SIZE);
+            for (i, batch) in entries.chunks(INDEX_BATCH_SIZE).enumerate() {
+                send_ctrl(
+                    stream,
+                    &ControlMsg::FolderIndex {
+                        folder_id: folder.folder_id.clone(),
+                        entries: batch.to_vec(),
+                        has_more: i + 1 < total_batches,
+                    },
+                )
+                .await?;
+            }
+        }
+
+        // 2. Lazily stream chunk lists ONLY for the files the puller actually wants to download
+        let req_chunk_paths = match recv_ctrl(stream).await? {
+            ControlMsg::RequestFileChunks {
+                folder_id,
+                rel_paths,
+            } if folder_id == folder.folder_id => rel_paths,
+            other => bail!("expected RequestFileChunks, got {:?}", other),
+        };
+
+        let mut chunk_index: HashMap<String, (String, ChunkMeta)> = HashMap::new();
+        let mut full_index_loaded = false;
+        for rel_path in &req_chunk_paths {
+            let chunks = db.get_file_chunks(&folder.folder_id, rel_path)?;
+            for c in &chunks {
+                chunk_index
+                    .entry(c.hash.clone())
+                    .or_insert_with(|| (rel_path.clone(), c.clone()));
+            }
+            for batch in chunks.chunks(CHUNK_LIST_BATCH_SIZE) {
+                send_ctrl(
+                    stream,
+                    &ControlMsg::FileChunks {
+                        folder_id: folder.folder_id.clone(),
+                        rel_path: rel_path.clone(),
+                        chunks: batch.to_vec(),
+                    },
+                )
+                .await?;
+            }
+        }
         send_ctrl(
             stream,
-            &ControlMsg::FolderIndex {
+            &ControlMsg::FileChunksComplete {
                 folder_id: folder.folder_id.clone(),
-                entries,
             },
         )
         .await?;
 
-        let chunk_index = build_chunk_index(db, &folder.folder_id)?;
         let root = PathBuf::from(&folder.local_path);
 
+        // 3. Stream requested blocks in bounded batches
         loop {
             let requested = match recv_ctrl(stream).await? {
                 ControlMsg::RequestBlocks { folder_id, hashes }
@@ -809,6 +989,11 @@ async fn run_push_phase(
                 )
                 .await?;
                 break;
+            }
+
+            if !full_index_loaded && requested.iter().any(|h| !chunk_index.contains_key(h)) {
+                chunk_index.extend(build_chunk_index(db, &folder.folder_id)?);
+                full_index_loaded = true;
             }
 
             let mut sent_count = 0usize;
@@ -1446,5 +1631,79 @@ mod tests {
         let _ = srv2.await.unwrap();
         assert!(!v_b.join("Projects/EmptyNested").exists());
         assert!(v_b.join("Projects").is_dir());
+    }
+
+    #[tokio::test]
+    async fn test_batched_index_and_local_hash_dedup_rename() {
+        let d_a = TempDir::new().unwrap();
+        let d_b = TempDir::new().unwrap();
+        let v_a = d_a.path().join("vault");
+        let v_b = d_b.path().join("vault");
+        fs::create_dir_all(&v_a).unwrap();
+        fs::create_dir_all(&v_b).unwrap();
+
+        // Create 620 files (> INDEX_BATCH_SIZE = 500) so FolderIndex MUST span multiple frames!
+        for i in 0..620 {
+            fs::write(
+                v_a.join(format!("item_{i:04}.txt")),
+                format!("payload-{i:04}").as_bytes(),
+            )
+            .unwrap();
+        }
+        // Plus a 256 KiB binary file to verify zero-byte local hash copy on rename
+        let big = vec![0xABu8; 256 * 1024];
+        fs::write(v_a.join("archive.bin"), &big).unwrap();
+
+        let id_a = DeviceIdentity::load_or_generate(&d_a.path().join("id.key")).unwrap();
+        let id_b = DeviceIdentity::load_or_generate(&d_b.path().join("id.key")).unwrap();
+        let db_a = StateDb::open(&d_a.path().join("state.db")).unwrap();
+        let db_b = StateDb::open(&d_b.path().join("state.db")).unwrap();
+        db_a.upsert_folder("vault", "My Files", v_a.to_str().unwrap(), true, "send_receive")
+            .unwrap();
+        db_b.upsert_folder("vault", "My Files", v_b.to_str().unwrap(), true, "send_receive")
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let srv1 = tokio::spawn({
+            let db = db_a.clone();
+            let id = DeviceIdentity::load_or_generate(&d_a.path().join("id.key")).unwrap();
+            async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let _ = handle_incoming_session(s, &id, "peer-a", &db, true)
+                    .await
+                    .unwrap();
+                listener
+            }
+        });
+        let r1 = sync_with_peer(&addr, &id_b, "peer-b", &db_b, true)
+            .await
+            .unwrap();
+        let listener = srv1.await.unwrap();
+        assert!(r1.trusted);
+        assert_eq!(r1.files_pulled, 621);
+        assert_eq!(fs::read(v_b.join("item_0619.txt")).unwrap(), b"payload-0619");
+        assert_eq!(fs::read(v_b.join("archive.bin")).unwrap(), big);
+
+        // Rename archive.bin on A -> B must copy locally by hash with ZERO bytes transferred!
+        fs::rename(v_a.join("archive.bin"), v_a.join("archive_renamed.bin")).unwrap();
+        let srv2 = tokio::spawn({
+            let db = db_a.clone();
+            async move {
+                let (s, _) = listener.accept().await.unwrap();
+                handle_incoming_session(s, &id_a, "peer-a", &db, false)
+                    .await
+                    .unwrap()
+            }
+        });
+        let r2 = sync_with_peer(&addr, &id_b, "peer-b", &db_b, false)
+            .await
+            .unwrap();
+        let _ = srv2.await.unwrap();
+        assert_eq!(r2.bytes_received, 0, "rename must copy locally by hash with zero wire blocks");
+        assert!(v_b.join("archive_renamed.bin").is_file());
+        assert!(!v_b.join("archive.bin").exists());
+        assert_eq!(fs::read(v_b.join("archive_renamed.bin")).unwrap(), big);
     }
 }

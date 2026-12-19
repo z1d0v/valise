@@ -26,6 +26,8 @@ private const val STAGE_DIR = ".valise-stage"
 private const val BLOBS_DIR = "blobs"
 private const val TMP_PREFIX = ".valise-tmp."
 private const val BLOCK_BATCH_SIZE = 32
+private const val INDEX_BATCH_SIZE = 500
+private const val CHUNK_LIST_BATCH_SIZE = 2000
 
 data class DriveBrowserItem(
     val name: String,
@@ -945,12 +947,22 @@ class SyncEngine(
         val startedMs = System.currentTimeMillis()
 
         for (folder in shared) {
-            val idxMsg = recvCtrl(enc)
-            val remoteEntries = idxMsg.getAsJsonArray("entries").map {
-                gson.fromJson(it, FileRecord::class.java)
+            // 1. Receive lightweight catalog metadata in bounded batches (chunks omitted)
+            val remoteEntries = mutableListOf<FileRecord>()
+            while (true) {
+                val idxMsg = recvCtrl(enc)
+                val msgType = idxMsg.get("type")?.asString
+                require(msgType == "folder_index") { "Expected folder_index, got $msgType" }
+                idxMsg.getAsJsonArray("entries")?.forEach { el ->
+                    remoteEntries.add(gson.fromJson(el, FileRecord::class.java))
+                }
+                if (idxMsg.get("has_more")?.asBoolean != true) break
             }
 
             if (folder.syncMode == "send_only") {
+                sendCtrl(enc, mapOf("type" to "request_file_chunks", "folder_id" to folder.folderId, "rel_paths" to emptyList<String>()))
+                val doneChunks = recvCtrl(enc)
+                require(doneChunks.get("type")?.asString == "file_chunks_complete") { "Expected file_chunks_complete" }
                 sendCtrl(enc, mapOf("type" to "request_blocks", "folder_id" to folder.folderId, "hashes" to emptyList<String>()))
                 recvCtrl(enc)
                 continue
@@ -959,17 +971,13 @@ class SyncEngine(
             val localMap = store.listFiles(folder.folderId).associateBy { it.relPath }
             val root = File(folder.localPath)
             val stageDir = File(root, STAGE_DIR)
-            val localChunks = mutableMapOf<String, Pair<File, ChunkMeta>>()
+            val localByHash = mutableMapOf<String, FileRecord>()
             for (f in localMap.values) {
-                val localFile = resolveLocalFile(folder, f)
-                if (!f.deleted && localFile != null && localFile.isFile) {
-                    for (c in f.chunks) localChunks.putIfAbsent(c.hash, Pair(localFile, c))
+                if (!f.deleted && !f.isDirEntry() && f.fileHash.isNotEmpty() && f.chunks.isNotEmpty()) {
+                    localByHash.putIfAbsent(f.fileHash, f)
                 }
             }
 
-            val neededOrder = mutableListOf<String>()
-            val neededSeen = hashSetOf<String>()
-            var bytesTotal = 0L
             val toPull = mutableListOf<Triple<FileRecord, FileRecord?, Boolean>>()
             val toDelete = mutableListOf<FileRecord>()
 
@@ -980,25 +988,6 @@ class SyncEngine(
                 if (onlyRelPath != null) return relPath == onlyRelPath || relPath.startsWith("$onlyRelPath/")
                 if (!selectiveCatalogOnly) return true
                 return store.isPathPinned(relPath) || isLocalPresent(localRec)
-            }
-
-            fun queueChunks(remote: FileRecord) {
-                // In opaque mode, if identical encrypted blob already exists locally, zero transfer needed!
-                if (opaqueBlobMode && blobFileForHash(root, remote.fileHash)?.isFile == true) {
-                    return
-                }
-                for (c in remote.chunks) {
-                    if (c.hash in localChunks) continue
-                    val staged = stageChunkFile(stageDir, c.hash)
-                    if (staged.isFile && staged.length() == expectedStagedLen(c.len)) {
-                        resumed++
-                        continue
-                    }
-                    if (neededSeen.add(c.hash)) {
-                        neededOrder.add(c.hash)
-                        bytesTotal += c.len
-                    }
-                }
             }
 
             for (remote in remoteEntries) {
@@ -1030,7 +1019,6 @@ class SyncEngine(
                     if (remote.deleted) {
                         store.upsertFile(folder.folderId, remote)
                     } else if (wantBytes) {
-                        queueChunks(remote)
                         toPull.add(Triple(remote, null, false))
                     } else {
                         store.upsertFile(folder.folderId, remote)
@@ -1039,7 +1027,6 @@ class SyncEngine(
                     val merged = mergeVv(local.version, remote.version)
                     if (merged != local.version) store.upsertFile(folder.folderId, local.copy(version = merged))
                     if (!remote.deleted && wantBytes && !isLocalPresent(local)) {
-                        queueChunks(remote)
                         toPull.add(Triple(remote, local, false))
                     }
                 } else {
@@ -1049,7 +1036,6 @@ class SyncEngine(
                             if (remote.deleted) {
                                 toDelete.add(remote)
                             } else if (wantBytes) {
-                                queueChunks(remote)
                                 toPull.add(Triple(remote, local, false))
                             } else {
                                 store.upsertFile(folder.folderId, remote)
@@ -1058,7 +1044,6 @@ class SyncEngine(
                         VvOrdering.CONCURRENT -> {
                             if (local.deleted && !remote.deleted) {
                                 if (wantBytes) {
-                                    queueChunks(remote)
                                     toPull.add(Triple(remote, local, false))
                                 } else {
                                     store.upsertFile(folder.folderId, remote)
@@ -1067,7 +1052,6 @@ class SyncEngine(
                                 val nextV = incrementVv(mergeVv(local.version, remote.version), identity.deviceId)
                                 store.upsertFile(folder.folderId, local.copy(version = nextV, modifiedBy = identity.deviceId))
                             } else if (wantBytes) {
-                                queueChunks(remote)
                                 toPull.add(Triple(remote, local, true))
                             } else {
                                 store.upsertFile(folder.folderId, remote)
@@ -1075,6 +1059,78 @@ class SyncEngine(
                         }
                     }
                 }
+            }
+
+            // 2. Lazily request chunk lists ONLY for files we actually need to download right now
+            val needChunksPaths = linkedSetOf<String>()
+            for ((remote, _, _) in toPull) {
+                val alreadyHasBlob = opaqueBlobMode && blobFileForHash(root, remote.fileHash)?.isFile == true
+                if (remote.size > 0L && !alreadyHasBlob) {
+                    needChunksPaths.add(remote.relPath)
+                }
+            }
+            sendCtrl(
+                enc,
+                mapOf(
+                    "type" to "request_file_chunks",
+                    "folder_id" to folder.folderId,
+                    "rel_paths" to needChunksPaths.toList()
+                )
+            )
+
+            val remoteChunksMap = mutableMapOf<String, MutableList<ChunkMeta>>()
+            while (true) {
+                val msg = recvCtrl(enc)
+                when (val t = msg.get("type")?.asString) {
+                    "file_chunks" -> {
+                        val rp = msg.get("rel_path").asString
+                        val list = remoteChunksMap.getOrPut(rp) { mutableListOf() }
+                        msg.getAsJsonArray("chunks")?.forEach { el ->
+                            list.add(gson.fromJson(el, ChunkMeta::class.java))
+                        }
+                    }
+                    "file_chunks_complete" -> break
+                    "error" -> throw IllegalStateException("Peer chunk list error: ${msg.get("message")?.asString}")
+                    else -> throw IllegalStateException("Expected file_chunks or file_chunks_complete, got $t")
+                }
+            }
+
+            // Attach received chunks and build local chunk index ONLY if wire blocks are needed
+            val localChunks = mutableMapOf<String, Pair<File, ChunkMeta>>()
+            if (needChunksPaths.isNotEmpty()) {
+                for (f in localMap.values) {
+                    val localFile = resolveLocalFile(folder, f)
+                    if (!f.deleted && localFile != null && localFile.isFile) {
+                        for (c in f.chunks) localChunks.putIfAbsent(c.hash, Pair(localFile, c))
+                    }
+                }
+            }
+
+            val neededOrder = mutableListOf<String>()
+            val neededSeen = hashSetOf<String>()
+            var bytesTotal = 0L
+
+            val resolvedPull = toPull.map { (remote, local, isConflict) ->
+                val resolvedChunks = remoteChunksMap[remote.relPath]
+                    ?: localByHash[remote.fileHash]?.chunks
+                    ?: remote.chunks
+                val withChunks = remote.copy(chunks = resolvedChunks)
+                val alreadyHasBlob = opaqueBlobMode && blobFileForHash(root, withChunks.fileHash)?.isFile == true
+                if (!alreadyHasBlob) {
+                    for (c in withChunks.chunks) {
+                        if (c.hash in localChunks) continue
+                        val staged = stageChunkFile(stageDir, c.hash)
+                        if (staged.isFile && staged.length() == expectedStagedLen(c.len)) {
+                            resumed++
+                            continue
+                        }
+                        if (neededSeen.add(c.hash)) {
+                            neededOrder.add(c.hash)
+                            bytesTotal += c.len
+                        }
+                    }
+                }
+                Triple(withChunks, local, isConflict)
             }
 
             // Stream missing chunks directly to encrypted disk staging dir in bounded batches
@@ -1126,7 +1182,7 @@ class SyncEngine(
                 store.logEvent("delete", "Removed ${del.relPath}")
             }
 
-            for ((remote, local, isConflict) in toPull) {
+            for ((remote, local, isConflict) in resolvedPull) {
                 val targetRel = if (isConflict && local != null && isLocalPresent(local)) {
                     val remoteWins = remote.mtimeMs > local.mtimeMs ||
                         (remote.mtimeMs == local.mtimeMs && remote.modifiedBy > local.modifiedBy)
@@ -1247,16 +1303,66 @@ class SyncEngine(
                         it.modifiedBy == identity.deviceId
                 }
             }
-            sendCtrl(enc, mapOf("type" to "folder_index", "folder_id" to folder.folderId, "entries" to entries))
 
-            val chunkIdx = mutableMapOf<String, Triple<File, String, ChunkMeta>>()
-            for (f in entries) {
-                val srcFile = resolveLocalFile(folder, f)
-                if (!f.deleted && srcFile != null && srcFile.isFile) {
-                    for (c in f.chunks) chunkIdx.putIfAbsent(c.hash, Triple(srcFile, f.relPath, c))
+            // 1. Stream lightweight catalog metadata in bounded batches (chunks omitted)
+            val metaEntries = entries.map { it.copy(chunks = emptyList()) }
+            if (metaEntries.isEmpty()) {
+                sendCtrl(
+                    enc,
+                    mapOf(
+                        "type" to "folder_index",
+                        "folder_id" to folder.folderId,
+                        "entries" to emptyList<FileRecord>(),
+                        "has_more" to false
+                    )
+                )
+            } else {
+                val batches = metaEntries.chunked(INDEX_BATCH_SIZE)
+                batches.forEachIndexed { idx, batch ->
+                    sendCtrl(
+                        enc,
+                        mapOf(
+                            "type" to "folder_index",
+                            "folder_id" to folder.folderId,
+                            "entries" to batch,
+                            "has_more" to (idx + 1 < batches.size)
+                        )
+                    )
                 }
             }
 
+            // 2. Lazily stream chunk lists ONLY for requested files
+            val reqChunksMsg = recvCtrl(enc)
+            require(reqChunksMsg.get("type")?.asString == "request_file_chunks") {
+                "Expected request_file_chunks, got ${reqChunksMsg.get("type")?.asString}"
+            }
+            val reqPaths = reqChunksMsg.getAsJsonArray("rel_paths")?.map { it.asString }.orEmpty()
+            val entriesByPath = entries.associateBy { it.relPath }
+            val chunkIdx = mutableMapOf<String, Triple<File, String, ChunkMeta>>()
+            var fullIndexBuilt = false
+
+            for (rp in reqPaths) {
+                val f = entriesByPath[rp] ?: continue
+                if (f.deleted || f.chunks.isEmpty()) continue
+                val srcFile = resolveLocalFile(folder, f)
+                if (srcFile != null && srcFile.isFile) {
+                    for (c in f.chunks) chunkIdx.putIfAbsent(c.hash, Triple(srcFile, f.relPath, c))
+                }
+                for (batch in f.chunks.chunked(CHUNK_LIST_BATCH_SIZE)) {
+                    sendCtrl(
+                        enc,
+                        mapOf(
+                            "type" to "file_chunks",
+                            "folder_id" to folder.folderId,
+                            "rel_path" to rp,
+                            "chunks" to batch
+                        )
+                    )
+                }
+            }
+            sendCtrl(enc, mapOf("type" to "file_chunks_complete", "folder_id" to folder.folderId))
+
+            // 3. Stream requested blocks in bounded batches
             while (true) {
                 val reqMsg = recvCtrl(enc)
                 val requested = reqMsg.getAsJsonArray("hashes").map { it.asString }
@@ -1266,6 +1372,16 @@ class SyncEngine(
                         mapOf("type" to "blocks_complete", "folder_id" to folder.folderId, "sent_count" to 0, "missing_hashes" to emptyList<String>())
                     )
                     break
+                }
+
+                if (!fullIndexBuilt && requested.any { it !in chunkIdx }) {
+                    for (f in entries) {
+                        val srcFile = resolveLocalFile(folder, f)
+                        if (!f.deleted && srcFile != null && srcFile.isFile) {
+                            for (c in f.chunks) chunkIdx.putIfAbsent(c.hash, Triple(srcFile, f.relPath, c))
+                        }
+                    }
+                    fullIndexBuilt = true
                 }
 
                 var sent = 0
@@ -1323,7 +1439,7 @@ class SyncEngine(
     ): SyncResult = synchronized(sessionLock) {
         val socket = Socket()
         socket.connect(InetSocketAddress(host, port), 5000)
-        socket.soTimeout = 30_000
+        socket.soTimeout = 60_000
 
         val (enc, peerInfo) = handshakeClient(socket, identity, deviceName)
         try {
@@ -1405,7 +1521,7 @@ class SyncEngine(
         selectiveCatalogOnly: Boolean = false,
         onProgress: (TransferProgress) -> Unit = {}
     ): SyncResult = synchronized(sessionLock) {
-        socket.soTimeout = 30_000
+        socket.soTimeout = 60_000
         val remoteIp = socket.inetAddress?.hostAddress?.removePrefix("/") ?: "unknown"
         val remoteAddr = if (remoteIp != "unknown") "$remoteIp:${dev.valise.android.crypto.DEFAULT_SYNC_PORT}" else "unknown"
         val (enc, peerInfo) = handshakeServer(socket, identity, deviceName)

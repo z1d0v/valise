@@ -32,11 +32,11 @@ import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-const val PROTOCOL_VERSION = 2
+const val PROTOCOL_VERSION = 3
 const val DEFAULT_SYNC_PORT = 47747
 const val FRAME_TYPE_CONTROL: Byte = 0x01
 const val FRAME_TYPE_BLOCK: Byte = 0x02
-const val MAX_FRAME_BYTES = 4 * 1024 * 1024
+const val MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 class DeviceIdentity private constructor(
     private val privateKey: PrivateKey,

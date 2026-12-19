@@ -604,4 +604,89 @@ class CrossPlatformInteropTest {
             phoneData.deleteRecursively()
         }
     }
+
+    @Test
+    fun testLargeCatalogBatchedIndexAndRemoteOnlyRenameWithRust() {
+        val rustBin = findRustValiseBinary()
+        assertTrue("Rust binary must be built before interop test", rustBin.exists())
+
+        val srvData = Files.createTempDirectory("lv-v3-srv").toFile()
+        val srvVault = File(srvData, "vault").apply { mkdirs() }
+        val phoneData = Files.createTempDirectory("lv-v3-phone").toFile()
+        val phoneVault = File(phoneData, "vault").apply { mkdirs() }
+
+        // Seed 560 files (> INDEX_BATCH_SIZE = 500) + a 2 MiB binary file on Rust server
+        val bulkDir = File(srvVault, "Library").apply { mkdirs() }
+        for (i in 0 until 560) {
+            File(bulkDir, "doc_%04d.txt".format(i)).writeText("Document number $i")
+        }
+        val largeBytes = ByteArray(2 * 1024 * 1024) { ((it * 31) and 0xFF).toByte() }
+        File(srvVault, "large_archive.bin").writeBytes(largeBytes)
+
+        val syncPort = ServerSocket(0).use { it.localPort }
+        val apiPort = ServerSocket(0).use { it.localPort }
+        assertEquals(
+            0,
+            ProcessBuilder(rustBin.absolutePath, "--data-dir", srvData.absolutePath, "folder", "add", "vault", srvVault.absolutePath)
+                .redirectErrorStream(true).start().waitFor()
+        )
+        val daemon = ProcessBuilder(
+            rustBin.absolutePath, "--data-dir", srvData.absolutePath,
+            "daemon", "--name", "omarchy-srv", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
+        ).redirectErrorStream(true).start()
+
+        try {
+            var ready = false
+            for (i in 0 until 50) {
+                try {
+                    java.net.Socket("127.0.0.1", syncPort).close()
+                    ready = true
+                    break
+                } catch (_: Exception) {
+                    Thread.sleep(100)
+                }
+            }
+            assertTrue("Rust daemon did not start", ready)
+
+            val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
+            val fileCrypto = EncryptedFileStore.loadOrCreateFileBacked(phoneData)
+            val phoneStore = VaultStore(File(phoneData, "state.json"))
+            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+            val engine = SyncEngine(phoneId, "android-v3", phoneStore, fileCrypto, opaqueBlobMode = true)
+
+            // 1. Selective catalog sync across 561 files + 2 MiB binary transfers ZERO block bytes!
+            val r1 = engine.syncWithPeer("127.0.0.1", syncPort, trustPeerNow = true, selectiveCatalogOnly = true)
+            assertTrue(r1.trusted)
+            assertEquals(0, r1.filesPulled)
+            assertEquals(0L, r1.bytesReceived)
+            assertEquals(560, engine.browseDrive("Library").size)
+            assertTrue(engine.browseDrive("").any { it.name == "large_archive.bin" && !it.isCached })
+
+            // 2. Rename the remote-only 2 MiB file from Android (never downloaded on phone!) -> Rust copies locally!
+            engine.renameDriveEntry("large_archive.bin", "renamed_archive.bin")
+            val r2 = engine.syncWithPeer("127.0.0.1", syncPort, trustPeerNow = false, selectiveCatalogOnly = true)
+            assertTrue(r2.trusted)
+            assertEquals(0L, r2.bytesSent)
+            assertTrue(File(srvVault, "renamed_archive.bin").isFile)
+            assertTrue(!File(srvVault, "large_archive.bin").exists())
+            assertTrue(File(srvVault, "renamed_archive.bin").readBytes().contentEquals(largeBytes))
+
+            // 3. On-demand download of the renamed 2 MiB file via lazy RequestFileChunks + RequestBlocks!
+            val r3 = engine.syncWithPeer(
+                "127.0.0.1", syncPort,
+                trustPeerNow = false,
+                selectiveCatalogOnly = true,
+                onlyRelPath = "renamed_archive.bin"
+            )
+            assertEquals(1, r3.filesPulled)
+            val blob = engine.resolveCachedFile("renamed_archive.bin")
+            assertTrue(blob != null && blob.isFile)
+            assertTrue(fileCrypto.readDecryptedBytes(blob!!).contentEquals(largeBytes))
+        } finally {
+            daemon.destroyForcibly()
+            daemon.waitFor()
+            srvData.deleteRecursively()
+            phoneData.deleteRecursively()
+        }
+    }
 }

@@ -428,16 +428,23 @@ private fun ValiseApp(
     var syncing by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(TransferProgress()) }
 
-    // Per-peer sync revision tracking for truthful Green / Orange / Muted header status dot
+    // Sync revision tracking for truthful Green / Orange / Muted header status dot:
+    // Orange ONLY when actively syncing OR local files changed since syncing with a paired device.
     var localStateRev by remember { mutableLongStateOf(uiPrefs.getLong("sync_local_rev", 0L)) }
+    var lastSyncedAnyPeerRev by remember {
+        mutableLongStateOf(
+            uiPrefs.getLong("sync_last_any_peer_rev", uiPrefs.getLong("sync_local_rev", 0L))
+        )
+    }
     var syncStateTick by remember { mutableIntStateOf(0) }
     var lastConnectedAtMs by remember { mutableLongStateOf(0L) }
-    var lastSyncFailed by remember { mutableStateOf(false) }
 
     fun getPeerSyncedRev(deviceId: String): Long =
         uiPrefs.getLong("sync_peer_rev_$deviceId", -1L)
 
     fun markLocalMutation() {
+        // Only mark pending changes when paired with at least one device
+        if (store.listTrustedPeers().isEmpty()) return
         val next = localStateRev + 1L
         localStateRev = next
         uiPrefs.edit().putLong("sync_local_rev", next).apply()
@@ -448,13 +455,17 @@ private fun ValiseApp(
         if (!res.trusted) return
         val peers = store.listTrustedPeers()
         var targetRev = localStateRev
-        // If another peer delivered new data in a 3+ device mesh, bump rev so remaining peers show pending until caught up
+        // If another peer delivered new data in a 3+ device mesh, bump rev so remaining peers can catch up
         if ((res.filesPulled > 0 || res.filesDeleted > 0) && peers.size > 1) {
             targetRev = localStateRev + 1L
             localStateRev = targetRev
             uiPrefs.edit().putLong("sync_local_rev", targetRev).apply()
         }
-        uiPrefs.edit().putLong("sync_peer_rev_${res.peerId}", targetRev).apply()
+        lastSyncedAnyPeerRev = targetRev
+        uiPrefs.edit()
+            .putLong("sync_peer_rev_${res.peerId}", targetRev)
+            .putLong("sync_last_any_peer_rev", targetRev)
+            .apply()
         lastConnectedAtMs = System.currentTimeMillis()
         syncStateTick++
     }
@@ -502,8 +513,6 @@ private fun ValiseApp(
             scope.launch(Dispatchers.Main) {
                 if (res != null && res.trusted) {
                     recordTrustedSession(res)
-                    val allNowSynced = store.listTrustedPeers().all { getPeerSyncedRev(it.deviceId) >= localStateRev }
-                    if (allNowSynced) lastSyncFailed = false
                 }
                 refreshUi()
             }
@@ -574,6 +583,20 @@ private fun ValiseApp(
         return out
     }
 
+    fun isNetworkUnreachableError(err: Throwable?): Boolean {
+        if (err == null) return true
+        if (err is java.net.ConnectException ||
+            err is java.net.NoRouteToHostException ||
+            err is java.net.UnknownHostException
+        ) return true
+        val msg = err.message?.lowercase().orEmpty()
+        return msg.contains("failed to connect") ||
+            msg.contains("connect timed out") ||
+            msg.contains("connection refused") ||
+            msg.contains("network is unreachable") ||
+            msg.contains("host is unreachable")
+    }
+
     fun syncAllReachable(silent: Boolean = false) {
         val endpoints = collectReachableTrustedEndpoints()
         if (endpoints.isEmpty()) {
@@ -588,6 +611,7 @@ private fun ValiseApp(
             var syncedDevices = 0
             var failedDevices = 0
             var lastPeerName = ""
+            var lastError: Throwable? = null
             var fanOutNeeded = false
             val reachedEndpoints = mutableListOf<Triple<String?, String, Int>>()
 
@@ -614,8 +638,9 @@ private fun ValiseApp(
                         reachedEndpoints.add(Triple(r.peerId, ep.second, ep.third))
                         recordTrustedSession(r)
                     }
-                }.onFailure {
+                }.onFailure { err ->
                     failedDevices++
+                    lastError = err
                 }
             }
 
@@ -635,7 +660,11 @@ private fun ValiseApp(
                     res.onSuccess { r ->
                         if (r.trusted) {
                             totalPushed += r.filesPushed
-                            uiPrefs.edit().putLong("sync_peer_rev_${r.peerId}", localStateRev).apply()
+                            lastSyncedAnyPeerRev = localStateRev
+                            uiPrefs.edit()
+                                .putLong("sync_peer_rev_${r.peerId}", localStateRev)
+                                .putLong("sync_last_any_peer_rev", localStateRev)
+                                .apply()
                             lastConnectedAtMs = System.currentTimeMillis()
                             syncStateTick++
                         }
@@ -645,15 +674,19 @@ private fun ValiseApp(
 
             progress = TransferProgress()
             syncing = false
-            val allCaughtUp = store.listTrustedPeers().let { list ->
-                list.isNotEmpty() && list.all { getPeerSyncedRev(it.deviceId) >= localStateRev }
-            }
-            lastSyncFailed = failedDevices > 0 || !allCaughtUp
             refreshUi()
 
             if (!silent) {
                 when {
-                    syncedDevices == 0 -> showToast("Couldn't reach paired devices on Wi-Fi")
+                    syncedDevices == 0 -> {
+                        val err = lastError
+                        if (isNetworkUnreachableError(err)) {
+                            showToast("Couldn't reach paired devices on Wi-Fi")
+                        } else {
+                            val detail = err?.message?.takeIf { it.isNotBlank() } ?: err?.javaClass?.simpleName ?: "Unknown error"
+                            showToast("Sync error: $detail")
+                        }
+                    }
                     failedDevices > 0 -> showToast("Synced $syncedDevices/${endpoints.size} devices ($failedDevices unreachable)")
                     totalPulled > 0 || totalPushed > 0 -> {
                         val target = if (syncedDevices == 1) lastPeerName else "$syncedDevices devices"
@@ -688,14 +721,10 @@ private fun ValiseApp(
             res.onSuccess { r ->
                 if (r.trusted) {
                     recordTrustedSession(r)
-                    val allNowSynced = store.listTrustedPeers().all { getPeerSyncedRev(it.deviceId) >= localStateRev }
-                    lastSyncFailed = !allNowSynced
                     if ((r.filesPulled > 0 || r.filesDeleted > 0) && store.listTrustedPeers().size > 1) {
                         shouldFanOut = true
                     }
                 }
-            }.onFailure {
-                lastSyncFailed = true
             }
             refreshUi()
             res.onSuccess { r ->
@@ -711,7 +740,13 @@ private fun ValiseApp(
                     showToast(summary)
                 }
             }.onFailure { err ->
-                if (!silent) showToast("Couldn't reach device: ${err.message}")
+                if (!silent) {
+                    if (isNetworkUnreachableError(err)) {
+                        showToast("Couldn't reach device on Wi-Fi")
+                    } else {
+                        showToast("Sync error: ${err.message ?: err.javaClass.simpleName}")
+                    }
+                }
             }
             if (shouldFanOut) {
                 syncAllReachable(silent = true)
@@ -1071,18 +1106,21 @@ private fun ValiseApp(
                                     Icon(Icons.Default.Close, contentDescription = "Close search", tint = TextSub)
                                 }
                             } else {
-                                // Live 3-state connection & sync health dot (Green / Orange / Muted)
-                                val syncedPeersCount = remember(trustedPeers, localStateRev, syncStateTick) {
-                                    trustedPeers.count { getPeerSyncedRev(it.deviceId) >= localStateRev }
-                                }
-                                val allPeersCaughtUp = trustedPeers.isNotEmpty() && syncedPeersCount == trustedPeers.size
+                                // Live 3-state connection & sync health dot (Green / Orange / Muted):
+                                // - No paired devices: always calm muted grey (never orange)
+                                // - Paired & not connected: muted grey unless local files changed since last sync
+                                // - Orange ONLY when actively syncing or local files changed & haven't synced yet
+                                // - Green when connected / recently synced and up to date
                                 val trustedIdSet = remember(trustedPeers) { trustedPeers.map { it.deviceId }.toSet() }
                                 val anyPeerLive = discoveredPeers.any { it.deviceId in trustedIdSet } ||
                                     (wfdState.connected && !wfdState.groupOwnerIp.isNullOrBlank())
                                 val recentlySynced = lastConnectedAtMs > 0L &&
                                     (System.currentTimeMillis() - lastConnectedAtMs) < 15 * 60_000L
-                                val dotIsOrange = syncing || (trustedPeers.isNotEmpty() && (!allPeersCaughtUp || lastSyncFailed))
-                                val dotIsGreen = !dotIsOrange && trustedPeers.isNotEmpty() && allPeersCaughtUp && (anyPeerLive || recentlySynced)
+                                val hasUnsyncedLocalChanges = remember(trustedPeers, localStateRev, lastSyncedAnyPeerRev, syncStateTick) {
+                                    trustedPeers.isNotEmpty() && localStateRev > lastSyncedAnyPeerRev
+                                }
+                                val dotIsOrange = syncing || hasUnsyncedLocalChanges
+                                val dotIsGreen = !dotIsOrange && trustedPeers.isNotEmpty() && (anyPeerLive || recentlySynced)
                                 val dotColor = when {
                                     dotIsOrange -> ValiseColors.Amber
                                     dotIsGreen -> OkGreen
@@ -1130,14 +1168,14 @@ private fun ValiseApp(
                                                     .clickable {
                                                         when {
                                                             syncing -> showToast("Syncing with your devices…")
-                                                            dotIsOrange && collectReachableTrustedEndpoints().isNotEmpty() ->
+                                                            trustedPeers.isEmpty() ->
+                                                                showToast("No paired devices — open Pairing to connect")
+                                                            hasUnsyncedLocalChanges && collectReachableTrustedEndpoints().isNotEmpty() ->
                                                                 syncAllReachable(silent = false)
-                                                            dotIsOrange ->
-                                                                showToast("Pending sync ($syncedPeersCount/${trustedPeers.size} devices up to date)")
+                                                            hasUnsyncedLocalChanges ->
+                                                                showToast("Unsynced changes — waiting for a paired device")
                                                             dotIsGreen ->
                                                                 showToast("Connected & in sync (${trustedPeers.size} ${if (trustedPeers.size == 1) "device" else "devices"})")
-                                                            trustedPeers.isEmpty() ->
-                                                                showToast("No paired devices yet — open Pairing to connect")
                                                             else ->
                                                                 showToast("Up to date · No paired devices nearby")
                                                         }
@@ -1727,7 +1765,7 @@ private fun ValiseApp(
                                                     )
                                                 }
                                             }
-                                            Text("Noise v2", color = TextSub, fontSize = 11.sp)
+                                            Text("Encrypted", color = TextSub, fontSize = 11.sp)
                                         }
 
                                         trustedPeers.forEach { tp ->
@@ -1781,7 +1819,7 @@ private fun ValiseApp(
                                                                     .background(OkGreen.copy(alpha = 0.18f))
                                                                     .padding(horizontal = 6.dp, vertical = 1.dp)
                                                             ) {
-                                                                Text("Online", color = OkGreen, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                                                Text("Nearby", color = OkGreen, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                                                             }
                                                         }
                                                     }
@@ -1816,6 +1854,10 @@ private fun ValiseApp(
                                                 IconButton(
                                                     onClick = {
                                                         store.removeTrustedPeer(tp.deviceId)
+                                                        if (store.listTrustedPeers().isEmpty()) {
+                                                            lastSyncedAnyPeerRev = localStateRev
+                                                            uiPrefs.edit().putLong("sync_last_any_peer_rev", localStateRev).apply()
+                                                        }
                                                         refreshUi()
                                                     },
                                                     modifier = Modifier.size(32.dp)

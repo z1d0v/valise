@@ -23,7 +23,7 @@ use crate::{DEFAULT_VAULT_ID, DISCOVERABLE_WINDOW_SECS, PAIRING_WINDOW_SECS};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncHealth {
-    pub state: String, // "unpaired" | "offline" | "syncing" | "pending" | "synced"
+    pub state: String, // "unpaired" | "idle" | "syncing" | "pending" | "synced"
     pub synced_peers: usize,
     pub total_peers: usize,
     pub pending_paths: Vec<String>,
@@ -222,10 +222,8 @@ impl DaemonHandle {
             "pending"
         } else if synced_peers == total_peers && last_sync_ms > 0 {
             "synced"
-        } else if synced_peers > 0 && synced_peers < total_peers {
-            "pending"
         } else {
-            "offline"
+            "idle"
         };
 
         SyncHealth {
@@ -453,12 +451,20 @@ impl DaemonHandle {
                 )
                 .await;
                 self.syncing_active.store(false, Ordering::SeqCst);
-                if let Ok(res) = res {
-                    if res.trusted {
-                        self.note_peer_synced(&res);
-                        synced += 1;
-                        if res.files_pulled > 0 || res.files_deleted > 0 {
-                            pulled_any = true;
+                match res {
+                    Ok(res) => {
+                        if res.trusted {
+                            self.note_peer_synced(&res);
+                            synced += 1;
+                            if res.files_pulled > 0 || res.files_deleted > 0 {
+                                pulled_any = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if !msg.contains("timed out") && !msg.contains("Connection refused") && !msg.contains("No route to host") {
+                            eprintln!("[valise] sync error ({addr}): {msg}");
                         }
                     }
                 }
@@ -516,6 +522,7 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                         }
                     }
                     Err(e) => {
+                        eprintln!("[valise] incoming sync error: {e:#}");
                         tracing::warn!("incoming sync session error: {e}");
                     }
                 }

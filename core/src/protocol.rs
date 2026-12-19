@@ -21,6 +21,7 @@ pub struct FileEntryWire {
     pub mode: u32,
     pub deleted: bool,
     pub file_hash: String,
+    #[serde(default)]
     pub chunks: Vec<ChunkMeta>,
     pub version: VersionVector,
     pub modified_by: String,
@@ -39,10 +40,27 @@ pub enum ControlMsg {
     FolderList {
         folders: Vec<FolderOffer>,
     },
-    /// Send file index for a mutually shared folder.
+    /// Send a bounded batch of lightweight file metadata (chunks omitted) for a shared folder.
     FolderIndex {
         folder_id: String,
         entries: Vec<FileEntryWire>,
+        #[serde(default)]
+        has_more: bool,
+    },
+    /// Request chunk lists ONLY for the specific files the puller actually needs to download.
+    RequestFileChunks {
+        folder_id: String,
+        rel_paths: Vec<String>,
+    },
+    /// Streamed bounded batch of ChunkMeta entries for a single requested file.
+    FileChunks {
+        folder_id: String,
+        rel_path: String,
+        chunks: Vec<ChunkMeta>,
+    },
+    /// Signals all requested file chunk lists for this folder have been transmitted.
+    FileChunksComplete {
+        folder_id: String,
     },
     /// Request a bounded batch of missing block hashes (streaming, zero-OOM).
     /// An empty `hashes` list signals the puller is finished requesting blocks for this folder.
