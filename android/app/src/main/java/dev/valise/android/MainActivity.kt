@@ -1,6 +1,7 @@
 package dev.valise.android
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -60,9 +61,12 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
@@ -159,27 +163,30 @@ class MainActivity : ComponentActivity() {
         vaultDir = File(filesDir, "vault").apply { mkdirs() }
         identity = DeviceIdentity.loadOrGenerateHardwareBacked(dataDir)
         fileCrypto = EncryptedFileStore.loadOrCreateHardwareBacked(dataDir)
-        store = SqliteVaultStore(applicationContext)
+        store = SqliteVaultStore(applicationContext, fileCrypto)
 
         val prefs = getSharedPreferences("valise_prefs", MODE_PRIVATE)
         if (prefs.getBoolean("app_lock_enabled", false)) {
             lockedState.value = true
         }
 
-        // Ensure unified self-contained Drive ("vault") exists automatically — zero setup forms!
-        if (store.listFolders().none { it.folderId == DEFAULT_VAULT_ID }) {
+        // Always enforce the unified self-contained private Drive ("vault") path — never external storage
+        val existingVault = store.listFolders().firstOrNull { it.folderId == DEFAULT_VAULT_ID }
+        if (existingVault == null || existingVault.localPath != vaultDir.absolutePath) {
             store.upsertFolder(
                 FolderConfig(
                     folderId = DEFAULT_VAULT_ID,
-                    label = "My Files",
+                    label = existingVault?.label ?: "My Files",
                     localPath = vaultDir.absolutePath,
-                    enabled = true
+                    enabled = existingVault?.enabled ?: true,
+                    syncMode = existingVault?.syncMode ?: "send_receive"
                 )
             )
         }
 
         val devName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
-        syncEngine = SyncEngine(identity, devName, store, fileCrypto)
+        syncEngine = SyncEngine(identity, devName, store, fileCrypto, opaqueBlobMode = true)
+        syncEngine.migrateLegacyMirroredFilesToBlobs()
         discovery = LanDiscoveryManager(this, identity.deviceId)
         wifiDirect = WifiDirectController(this)
 
@@ -222,7 +229,6 @@ class MainActivity : ComponentActivity() {
                     ValiseApp(
                         identity = identity,
                         fileCrypto = fileCrypto,
-                        vaultDir = vaultDir,
                         store = store,
                         syncEngine = syncEngine,
                         discovery = discovery,
@@ -356,12 +362,25 @@ private enum class DriveSortField(val key: String, val label: String) {
     }
 }
 
+/**
+ * Adds FLAG_ACTIVITY_NO_HISTORY so if the user switches away from the system document picker
+ * without backing out, tapping the Valise launcher icon later always returns to Valise's Files screen.
+ */
+private class NoHistoryOpenMultipleDocuments : ActivityResultContracts.OpenMultipleDocuments() {
+    override fun createIntent(context: Context, input: Array<String>): Intent =
+        super.createIntent(context, input).addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY)
+}
+
+private class NoHistoryOpenDocumentTree : ActivityResultContracts.OpenDocumentTree() {
+    override fun createIntent(context: Context, input: Uri?): Intent =
+        super.createIntent(context, input).addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY)
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun ValiseApp(
     identity: DeviceIdentity,
     fileCrypto: EncryptedFileStore,
-    vaultDir: File,
     store: VaultStoreApi,
     syncEngine: SyncEngine,
     discovery: LanDiscoveryManager,
@@ -549,8 +568,8 @@ private fun ValiseApp(
     }
 
     fun ensureFileCachedThen(item: DriveBrowserItem, action: (File) -> Unit) {
-        val localFile = File(vaultDir, item.relPath)
-        if (localFile.isFile) {
+        val localFile = syncEngine.resolveCachedFile(item.relPath)
+        if (localFile != null && localFile.isFile) {
             action(localFile)
             return
         }
@@ -577,7 +596,8 @@ private fun ValiseApp(
             syncing = false
             refreshUi()
             res.onSuccess {
-                if (localFile.isFile) action(localFile)
+                val downloaded = syncEngine.resolveCachedFile(item.relPath)
+                if (downloaded != null && downloaded.isFile) action(downloaded)
                 else showToast("File unavailable on peer")
             }.onFailure { err ->
                 showToast("Download failed: ${err.message}")
@@ -585,22 +605,21 @@ private fun ValiseApp(
         }
     }
 
-    // Native Android multi-file picker for "+ Add files"
+    // Native Android multi-file picker for "+ Add files" (auto-dismissed if user switches apps)
     val filePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
+        NoHistoryOpenMultipleDocuments()
     ) { uris: List<Uri> ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            val targetDir = if (currentPath.isEmpty()) vaultDir else File(vaultDir, currentPath)
+            val destRel = currentPath
             val count = withContext(Dispatchers.IO) {
                 var added = 0
                 for (uri in uris) {
                     runCatching {
-                        LocalStorageExporter.importContentUri(ctx, uri, targetDir, fileCrypto)
+                        LocalStorageExporter.importContentUri(ctx, uri, destRel, syncEngine)
                         added++
                     }
                 }
-                syncEngine.primaryVaultFolder()?.let { syncEngine.scanFolder(it, selectiveCatalogOnly = true) }
                 added
             }
             refreshUi()
@@ -611,18 +630,16 @@ private fun ValiseApp(
         }
     }
 
-    // Native Android folder picker for "+ Add folder"
+    // Native Android folder picker for "+ Add folder" (auto-dismissed if user switches apps)
     val folderPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+        NoHistoryOpenDocumentTree()
     ) { treeUri: Uri? ->
         if (treeUri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val targetDir = if (currentPath.isEmpty()) vaultDir else File(vaultDir, currentPath)
+            val destRel = currentPath
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    val imported = LocalStorageExporter.importFolderTreeUri(ctx, treeUri, targetDir, fileCrypto)
-                    syncEngine.primaryVaultFolder()?.let { syncEngine.scanFolder(it, selectiveCatalogOnly = true) }
-                    imported
+                    LocalStorageExporter.importFolderTreeUri(ctx, treeUri, destRel, syncEngine)
                 }
             }
             refreshUi()
@@ -719,9 +736,13 @@ private fun ValiseApp(
                 0 -> {
                     val displayedItems = remember(driveItems, offlineOnly, sortField, sortAsc) {
                         val filtered = if (offlineOnly) {
+                            val activeRecs = store.listFiles(DEFAULT_VAULT_ID).filter { !it.deleted && !it.isDirEntry() }
                             driveItems.filter { item ->
                                 if (item.isDir) {
-                                    item.isPinned || item.isCached || File(vaultDir, item.relPath).walkTopDown().any { it.isFile }
+                                    item.isPinned || item.isCached || activeRecs.any { rec ->
+                                        rec.relPath.startsWith("${item.relPath}/") &&
+                                            syncEngine.resolveCachedFile(rec.relPath) != null
+                                    }
                                 } else {
                                     item.isCached || item.isPinned
                                 }
@@ -751,7 +772,7 @@ private fun ValiseApp(
                             viewingDocItem = item
                         } else {
                             ensureFileCachedThen(item) { file ->
-                                runCatching { LocalStorageExporter.openCachedFile(ctx, file, fileCrypto) }
+                                runCatching { LocalStorageExporter.openCachedFile(ctx, file, item.name, fileCrypto) }
                                     .onFailure { showToast("No app found to open ${item.name}") }
                             }
                         }
@@ -761,7 +782,7 @@ private fun ValiseApp(
                         selectedPaths = if (relPath in selectedPaths) selectedPaths - relPath else selectedPaths + relPath
                     }
 
-                    // Top Bar: Contextual Multi-Select Bar OR Clean Files Header
+                    // Top Bar: Contextual Multi-Select Bar OR Clean Editorial Files Header
                     if (selectedPaths.isNotEmpty()) {
                         val selectedItems = displayedItems.filter { it.relPath in selectedPaths }
                         Row(
@@ -807,7 +828,9 @@ private fun ValiseApp(
                             }
                             if (selectedItems.any { !it.isDir }) {
                                 IconButton(onClick = {
-                                    val filesToExport = selectedItems.filter { !it.isDir && File(vaultDir, it.relPath).isFile }
+                                    val filesToExport = selectedItems
+                                        .filter { !it.isDir }
+                                        .mapNotNull { item -> syncEngine.resolveCachedFile(item.relPath)?.let { item to it } }
                                     selectedPaths = emptySet()
                                     if (filesToExport.isEmpty()) {
                                         showToast("Open or pin files first to cache before storing locally")
@@ -815,9 +838,9 @@ private fun ValiseApp(
                                         scope.launch {
                                             val exported = withContext(Dispatchers.IO) {
                                                 var n = 0
-                                                for (it in filesToExport) {
+                                                for ((it, blob) in filesToExport) {
                                                     runCatching {
-                                                        LocalStorageExporter.storeLocally(ctx, File(vaultDir, it.relPath), it.relPath, fileCrypto)
+                                                        LocalStorageExporter.storeLocally(ctx, blob, it.relPath, fileCrypto)
                                                         n++
                                                     }
                                                 }
@@ -868,9 +891,9 @@ private fun ValiseApp(
                             } else {
                                 if (currentPath.isEmpty()) {
                                     Image(
-                                        painter = painterResource(id = R.drawable.ic_launcher_fg),
+                                        painter = painterResource(id = R.drawable.ic_valise_mark),
                                         contentDescription = "Valise",
-                                        modifier = Modifier.size(30.dp)
+                                        modifier = Modifier.size(26.dp)
                                     )
                                     Spacer(Modifier.width(10.dp))
                                 }
@@ -894,6 +917,21 @@ private fun ValiseApp(
                                         )
                                     }
                                 }
+                                if (driveItems.isNotEmpty() || gridMode) {
+                                    IconButton(
+                                        onClick = {
+                                            gridMode = !gridMode
+                                            uiPrefs.edit().putBoolean("files_grid_mode", gridMode).apply()
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = if (gridMode) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
+                                            contentDescription = if (gridMode) "List view" else "Grid view",
+                                            tint = TextSub,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                }
                                 IconButton(onClick = { searchOpen = true }) {
                                     Icon(Icons.Default.Search, contentDescription = "Search", tint = TextSub)
                                 }
@@ -901,122 +939,113 @@ private fun ValiseApp(
                         }
                     }
 
-                    // Slim Utility Bar: Sort chip + All/Offline filter + List/Grid view toggle
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box {
+                    // Minimal borderless Sort / Offline sub-bar (shown only when vault has content or filter is active)
+                    if ((driveItems.isNotEmpty() || offlineOnly) && selectedPaths.isEmpty() && !searchOpen) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { sortMenuOpen = true }
+                                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Sort,
+                                        contentDescription = "Sort",
+                                        tint = Accent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        "${sortField.label} ${if (sortAsc) "↑" else "↓"}",
+                                        color = TextSub,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = sortMenuOpen,
+                                    onDismissRequest = { sortMenuOpen = false },
+                                    containerColor = SurfaceDark
+                                ) {
+                                    DriveSortField.entries.forEach { field ->
+                                        val active = sortField == field
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    "${field.label}${if (active) (if (sortAsc) " ↑" else " ↓") else ""}",
+                                                    color = if (active) Accent else TextMain,
+                                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                if (sortField == field) {
+                                                    sortAsc = !sortAsc
+                                                } else {
+                                                    sortField = field
+                                                    sortAsc = field == DriveSortField.NAME
+                                                }
+                                                uiPrefs.edit()
+                                                    .putString("files_sort_field", sortField.key)
+                                                    .putBoolean("files_sort_asc", sortAsc)
+                                                    .apply()
+                                                sortMenuOpen = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.weight(1f))
+
                             Row(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(SurfaceDark)
-                                    .border(1.dp, Hairline, RoundedCornerShape(10.dp))
-                                    .clickable { sortMenuOpen = true }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (offlineOnly) ValiseColors.GoldWash else Color.Transparent)
+                                    .clickable { offlineOnly = !offlineOnly }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Icon(
-                                    Icons.AutoMirrored.Filled.Sort,
-                                    contentDescription = "Sort",
-                                    tint = Accent,
-                                    modifier = Modifier.size(15.dp)
+                                    Icons.Default.OfflinePin,
+                                    contentDescription = null,
+                                    tint = if (offlineOnly) Accent else TextSub.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    "${sortField.label} ${if (sortAsc) "↑" else "↓"}",
-                                    color = TextMain,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
+                                    if (offlineOnly) "Offline only" else "All files",
+                                    color = if (offlineOnly) Accent else TextSub,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (offlineOnly) FontWeight.SemiBold else FontWeight.Normal
                                 )
                             }
-                            DropdownMenu(
-                                expanded = sortMenuOpen,
-                                onDismissRequest = { sortMenuOpen = false },
-                                containerColor = SurfaceDark
-                            ) {
-                                DriveSortField.entries.forEach { field ->
-                                    val active = sortField == field
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                "${field.label}${if (active) (if (sortAsc) " ↑" else " ↓") else ""}",
-                                                color = if (active) Accent else TextMain,
-                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
-                                            )
-                                        },
-                                        onClick = {
-                                            if (sortField == field) {
-                                                sortAsc = !sortAsc
-                                            } else {
-                                                sortField = field
-                                                sortAsc = field == DriveSortField.NAME
-                                            }
-                                            uiPrefs.edit()
-                                                .putString("files_sort_field", sortField.key)
-                                                .putBoolean("files_sort_asc", sortAsc)
-                                                .apply()
-                                            sortMenuOpen = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        // Offline-only filter pill
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (offlineOnly) ValiseColors.GoldWash else SurfaceDark)
-                                .border(
-                                    1.dp,
-                                    if (offlineOnly) ValiseColors.BorderGold else Hairline,
-                                    RoundedCornerShape(10.dp)
-                                )
-                                .clickable { offlineOnly = !offlineOnly }
-                                .padding(horizontal = 11.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                if (offlineOnly) "Offline only" else "All files",
-                                color = if (offlineOnly) Accent else TextSub,
-                                fontSize = 12.sp,
-                                fontWeight = if (offlineOnly) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        }
-
-                        Spacer(Modifier.weight(1f))
-
-                        // List <-> Grid view toggle
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(SurfaceDark)
-                                .border(1.dp, Hairline, RoundedCornerShape(10.dp))
-                                .clickable {
-                                    gridMode = !gridMode
-                                    uiPrefs.edit().putBoolean("files_grid_mode", gridMode).apply()
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (gridMode) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
-                                contentDescription = if (gridMode) "List view" else "Grid view",
-                                tint = Accent,
-                                modifier = Modifier.size(18.dp)
-                            )
                         }
                     }
 
-                    HorizontalDivider(color = Hairline, thickness = 0.7.dp)
+                    HorizontalDivider(color = Hairline, thickness = 0.6.dp)
 
-                    // Pull-to-refresh wrapping List / Grid / Empty state
+                    // Pull-to-refresh with custom champagne-gold indicator on OLED / Washi surface
+                    val pullState = rememberPullToRefreshState()
                     PullToRefreshBox(
+                        state = pullState,
                         isRefreshing = syncing,
                         onRefresh = { syncAnyReachable(silent = false) },
+                        indicator = {
+                            PullToRefreshDefaults.Indicator(
+                                state = pullState,
+                                isRefreshing = syncing,
+                                containerColor = SurfaceAlt,
+                                color = Accent,
+                                modifier = Modifier.align(Alignment.TopCenter)
+                            )
+                        },
                         modifier = Modifier.fillMaxSize()
                     ) {
                         if (displayedItems.isEmpty()) {
@@ -1031,15 +1060,19 @@ private fun ValiseApp(
                                     ) {
                                         Column(
                                             horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            Icon(Icons.Default.Folder, contentDescription = null, tint = TextSub, modifier = Modifier.size(44.dp))
+                                            Image(
+                                                painter = painterResource(id = R.drawable.ic_valise_mark),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(44.dp).alpha(0.75f)
+                                            )
                                             Text(
                                                 when {
                                                     searchQuery.isNotBlank() -> "No matching files"
                                                     offlineOnly -> "No cached offline files here"
                                                     trustedPeers.isEmpty() -> "Pair your computer or server"
-                                                    else -> "This folder is empty"
+                                                    else -> "Your vault is empty"
                                                 },
                                                 fontSize = 16.sp,
                                                 fontWeight = FontWeight.Medium,
@@ -1075,9 +1108,10 @@ private fun ValiseApp(
                                     val (icon, tint) = iconForItem(item)
                                     val selected = item.relPath in selectedPaths
                                     val isImg = !item.isDir && isImageFileName(item.name)
+                                    val thumbFile = if (isImg && item.isCached) syncEngine.resolveCachedFile(item.relPath) else null
                                     val thumb = if (isImg) {
                                         rememberEncryptedThumbnail(
-                                            file = File(vaultDir, item.relPath),
+                                            file = thumbFile,
                                             fileCrypto = fileCrypto,
                                             isCached = item.isCached,
                                             targetPx = 360
@@ -1203,9 +1237,10 @@ private fun ValiseApp(
                                     val (icon, tint) = iconForItem(item)
                                     val selected = item.relPath in selectedPaths
                                     val isImg = !item.isDir && isImageFileName(item.name)
+                                    val thumbFile = if (isImg && item.isCached) syncEngine.resolveCachedFile(item.relPath) else null
                                     val thumb = if (isImg) {
                                         rememberEncryptedThumbnail(
-                                            file = File(vaultDir, item.relPath),
+                                            file = thumbFile,
                                             fileCrypto = fileCrypto,
                                             isCached = item.isCached,
                                             targetPx = 140
@@ -1331,8 +1366,7 @@ private fun ValiseApp(
                 // =============================================================
                 1 -> {
                     val allCatalog = store.listFiles(DEFAULT_VAULT_ID).filter { !it.deleted && !it.isDirEntry() }
-                    val cachedFiles = allCatalog.filter { File(vaultDir, it.relPath).isFile }
-                    val cachedBytes = cachedFiles.sumOf { File(vaultDir, it.relPath).length() }
+                    val (cachedCount, cachedBytes) = syncEngine.cachedStorageSummary()
                     val pinnedCount = store.listPinnedPaths().size
 
                     LazyColumn(
@@ -1381,22 +1415,14 @@ private fun ValiseApp(
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text("Storage & Cache", fontWeight = FontWeight.SemiBold, color = TextMain, fontSize = 14.sp)
                                     Text(
-                                        "${allCatalog.size} files in your Drive  •  ${cachedFiles.size} cached on phone (${fmtBytes(cachedBytes)})",
+                                        "${allCatalog.size} files in your Drive  •  $cachedCount cached on phone (${fmtBytes(cachedBytes)})",
                                         fontSize = 13.sp,
                                         color = TextSub
                                     )
-                                    if (cachedFiles.isNotEmpty()) {
+                                    if (cachedCount > 0) {
                                         TextButton(
                                             onClick = {
-                                                val pins = store.listPinnedPaths()
-                                                var freed = 0
-                                                for (f in cachedFiles) {
-                                                    val pinned = f.relPath in pins || pins.any { f.relPath.startsWith("$it/") }
-                                                    if (!pinned) {
-                                                        File(vaultDir, f.relPath).delete()
-                                                        freed++
-                                                    }
-                                                }
+                                                val freed = syncEngine.clearUnpinnedCache()
                                                 refreshUi()
                                                 showToast("Cleared $freed unpinned cached file(s)")
                                             },
@@ -1490,10 +1516,10 @@ private fun ValiseApp(
                                     }
                                     HorizontalDivider(color = Hairline, thickness = 0.6.dp)
                                     Text(
-                                        "Security: Noise v2 encrypted handshake • " +
+                                        "Security: Noise v2 sync • " +
                                             (if (identity.hardwareBacked) "Hardware Keystore ID" else "P-256 ID") +
                                             " • " +
-                                            (if (fileCrypto.hardwareBacked) "Hardware-encrypted cache" else "AES-256-GCM cache"),
+                                            (if (fileCrypto.hardwareBacked) "Encrypted catalog DB & opaque blobs" else "AES-256-GCM catalog & blobs"),
                                         fontSize = 11.5.sp,
                                         color = Accent
                                     )
@@ -1920,7 +1946,7 @@ private fun ValiseApp(
         ImageViewerOverlay(
             images = folderImages,
             initialIndex = startIdx.coerceIn(0, (folderImages.size - 1).coerceAtLeast(0)),
-            vaultDir = vaultDir,
+            resolveFile = { rel -> syncEngine.resolveCachedFile(rel) },
             fileCrypto = fileCrypto,
             onClose = { viewingImageIndex = null },
             onRequestDownload = { imgItem, onReady ->
@@ -1944,7 +1970,7 @@ private fun ValiseApp(
             },
             onShare = { imgItem ->
                 ensureFileCachedThen(imgItem) { cached ->
-                    LocalStorageExporter.shareCachedFile(ctx, cached, fileCrypto)
+                    LocalStorageExporter.shareCachedFile(ctx, cached, imgItem.name, fileCrypto)
                 }
             }
         )
@@ -1954,7 +1980,7 @@ private fun ValiseApp(
     viewingDocItem?.let { docItem ->
         DocumentViewerOverlay(
             item = docItem,
-            vaultDir = vaultDir,
+            resolveFile = { rel -> syncEngine.resolveCachedFile(rel) },
             fileCrypto = fileCrypto,
             onClose = { viewingDocItem = null },
             onRequestDownload = { target, onReady ->
@@ -1979,7 +2005,7 @@ private fun ValiseApp(
             },
             onShare = { target ->
                 ensureFileCachedThen(target) { cached ->
-                    LocalStorageExporter.shareCachedFile(ctx, cached, fileCrypto)
+                    LocalStorageExporter.shareCachedFile(ctx, cached, target.name, fileCrypto)
                 }
             },
             onToast = { showToast(it) }
@@ -2083,7 +2109,7 @@ private fun ValiseApp(
                         onClick = {
                             activeItemSheet = null
                             ensureFileCachedThen(item) { cached ->
-                                LocalStorageExporter.shareCachedFile(ctx, cached, fileCrypto)
+                                LocalStorageExporter.shareCachedFile(ctx, cached, item.name, fileCrypto)
                             }
                         }
                     )
@@ -2184,11 +2210,10 @@ private fun ValiseApp(
                 Button(onClick = {
                     val clean = folderName.trim().replace("/", "_")
                     if (clean.isNotEmpty()) {
-                        val target = if (currentPath.isEmpty()) File(vaultDir, clean) else File(File(vaultDir, currentPath), clean)
-                        target.mkdirs()
+                        val rel = if (currentPath.isEmpty()) clean else "$currentPath/$clean"
                         scope.launch {
                             withContext(Dispatchers.IO) {
-                                syncEngine.primaryVaultFolder()?.let { syncEngine.scanFolder(it, selectiveCatalogOnly = true) }
+                                runCatching { syncEngine.createFolder(rel) }
                             }
                             refreshUi()
                             syncAnyReachable(silent = true)
@@ -2460,25 +2485,22 @@ private fun ValiseApp(
                             val fileName = noteTitle.trim().replace("/", "_").ifBlank { "shared-note.txt" }
                             onClearShared()
                             scope.launch {
-                                val targetDir = if (dest.isEmpty()) vaultDir else File(vaultDir, dest)
                                 val savedCount = withContext(Dispatchers.IO) {
-                                    targetDir.mkdirs()
                                     var n = 0
                                     if (uris.isNotEmpty()) {
                                         for (uri in uris) {
                                             runCatching {
-                                                LocalStorageExporter.importContentUri(ctx, uri, targetDir, fileCrypto)
+                                                LocalStorageExporter.importContentUri(ctx, uri, dest, syncEngine)
                                                 n++
                                             }
                                         }
                                     } else if (!txt.isNullOrEmpty()) {
                                         runCatching {
-                                            val dstFile = File(targetDir, fileName)
-                                            fileCrypto.writeEncryptedFromStream(txt.byteInputStream(Charsets.UTF_8), dstFile)
+                                            val noteRel = if (dest.isEmpty()) fileName else "$dest/$fileName"
+                                            syncEngine.importStreamToVault(noteRel, txt.byteInputStream(Charsets.UTF_8))
                                             n++
                                         }
                                     }
-                                    syncEngine.primaryVaultFolder()?.let { syncEngine.scanFolder(it, selectiveCatalogOnly = true) }
                                     n
                                 }
                                 selectedTab = 0

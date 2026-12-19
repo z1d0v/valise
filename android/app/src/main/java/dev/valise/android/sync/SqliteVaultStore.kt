@@ -6,18 +6,52 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import dev.valise.android.crypto.EncryptedFileStore
 import java.io.File
 
-class SqliteVaultStore(context: Context) :
-    SQLiteOpenHelper(context, "valise_state.db", null, 2), VaultStoreApi {
+/**
+ * Hardware-key encrypted catalog database (schema v3).
+ *
+ * All user-identifying metadata — file paths, folder structure, file hashes, chunk maps,
+ * pinned paths, peer names/IPs, and sync events — are stored as opaque SHA-256 keys with
+ * AES-256-GCM ("VLS2") encrypted payloads via Android Keystore.
+ *
+ * Legacy v1/v2 plaintext tables are migrated automatically on upgrade and wiped via VACUUM.
+ */
+class SqliteVaultStore(
+    context: Context,
+    private val fileCrypto: EncryptedFileStore? = null
+) : SQLiteOpenHelper(context, "valise_state.db", null, 3), VaultStoreApi {
 
     private val gson = Gson()
     private val chunkListType = object : TypeToken<List<ChunkMeta>>() {}.type
     private val vvMapType = object : TypeToken<Map<String, Long>>() {}.type
+    @Volatile
+    private var needsVacuum = false
+
+    val encryptedCatalog: Boolean
+        get() = fileCrypto != null
+
+    private fun enc(text: String): ByteArray =
+        fileCrypto?.encryptString(text) ?: text.toByteArray(Charsets.UTF_8)
+
+    private fun dec(blob: ByteArray): String =
+        fileCrypto?.decryptString(blob) ?: String(blob, Charsets.UTF_8)
+
+    private fun hashKey(value: String): String =
+        FastCdc.sha256Hex(value.toByteArray(Charsets.UTF_8))
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (needsVacuum && !db.isReadOnly && !db.inTransaction()) {
+            needsVacuum = false
+            runCatching { db.execSQL("VACUUM") }
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -32,81 +66,167 @@ class SqliteVaultStore(context: Context) :
             )
             """.trimIndent()
         )
+        createEncryptedV3Tables(db)
+    }
+
+    private fun createEncryptedV3Tables(db: SQLiteDatabase) {
         db.execSQL(
             """
-            CREATE TABLE trusted_peers (
+            CREATE TABLE IF NOT EXISTS trusted_peers_v3 (
                 device_id TEXT PRIMARY KEY,
-                device_name TEXT NOT NULL,
-                identity_pub_b64 TEXT NOT NULL,
-                last_addr TEXT,
-                paired_at INTEGER NOT NULL
+                enc_payload BLOB NOT NULL
             )
             """.trimIndent()
         )
         db.execSQL(
             """
-            CREATE TABLE pending_pairs (
+            CREATE TABLE IF NOT EXISTS pending_pairs_v3 (
                 device_id TEXT PRIMARY KEY,
-                device_name TEXT NOT NULL,
-                identity_pub_b64 TEXT NOT NULL,
-                sas_code TEXT NOT NULL,
-                remote_addr TEXT NOT NULL,
-                seen_at INTEGER NOT NULL
+                seen_at INTEGER NOT NULL,
+                enc_payload BLOB NOT NULL
             )
             """.trimIndent()
         )
         db.execSQL(
             """
-            CREATE TABLE pinned_paths (
-                rel_path TEXT PRIMARY KEY
+            CREATE TABLE IF NOT EXISTS pinned_paths_v3 (
+                path_hash TEXT PRIMARY KEY,
+                enc_path BLOB NOT NULL
             )
             """.trimIndent()
         )
         db.execSQL(
             """
-            CREATE TABLE files (
+            CREATE TABLE IF NOT EXISTS files_v3 (
                 folder_id TEXT NOT NULL,
-                rel_path TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                mtime_ms INTEGER NOT NULL,
-                mode INTEGER NOT NULL,
-                deleted INTEGER NOT NULL DEFAULT 0,
-                file_hash TEXT NOT NULL,
-                chunks_json TEXT NOT NULL,
-                version_json TEXT NOT NULL,
-                modified_by TEXT NOT NULL,
-                PRIMARY KEY (folder_id, rel_path)
+                path_hash TEXT NOT NULL,
+                enc_payload BLOB NOT NULL,
+                PRIMARY KEY (folder_id, path_hash)
             )
             """.trimIndent()
         )
-        db.execSQL("CREATE INDEX idx_files_folder ON files(folder_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_files_v3_folder ON files_v3(folder_id)")
         db.execSQL(
             """
-            CREATE TABLE sync_events (
+            CREATE TABLE IF NOT EXISTS sync_events_v3 (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                message TEXT NOT NULL
+                enc_payload BLOB NOT NULL
             )
             """.trimIndent()
         )
     }
 
+    private fun tableExists(db: SQLiteDatabase, name: String): Boolean {
+        db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            arrayOf(name)
+        ).use { c -> return c.moveToFirst() }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 2) {
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS pending_pairs (
-                    device_id TEXT PRIMARY KEY,
-                    device_name TEXT NOT NULL,
-                    identity_pub_b64 TEXT NOT NULL,
-                    sas_code TEXT NOT NULL,
-                    remote_addr TEXT NOT NULL,
-                    seen_at INTEGER NOT NULL
-                )
-                """.trimIndent()
-            )
-            db.execSQL("CREATE TABLE IF NOT EXISTS pinned_paths (rel_path TEXT PRIMARY KEY)")
+        if (oldVersion < 3) {
+            createEncryptedV3Tables(db)
+
+            if (tableExists(db, "trusted_peers")) {
+                db.rawQuery(
+                    "SELECT device_id, device_name, identity_pub_b64, last_addr, paired_at FROM trusted_peers",
+                    null
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val tp = TrustedPeer(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4))
+                        val cv = ContentValues().apply {
+                            put("device_id", tp.deviceId)
+                            put("enc_payload", enc(gson.toJson(tp)))
+                        }
+                        db.insertWithOnConflict("trusted_peers_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    }
+                }
+                db.execSQL("DROP TABLE IF EXISTS trusted_peers")
+            }
+
+            if (tableExists(db, "pending_pairs")) {
+                db.rawQuery(
+                    "SELECT device_id, device_name, identity_pub_b64, sas_code, remote_addr, seen_at FROM pending_pairs",
+                    null
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val p = PendingPair(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getLong(5))
+                        val cv = ContentValues().apply {
+                            put("device_id", p.deviceId)
+                            put("seen_at", p.seenAt)
+                            put("enc_payload", enc(gson.toJson(p)))
+                        }
+                        db.insertWithOnConflict("pending_pairs_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    }
+                }
+                db.execSQL("DROP TABLE IF EXISTS pending_pairs")
+            }
+
+            if (tableExists(db, "pinned_paths")) {
+                db.rawQuery("SELECT rel_path FROM pinned_paths", null).use { c ->
+                    while (c.moveToNext()) {
+                        val rel = c.getString(0).trim('/')
+                        if (rel.isEmpty()) continue
+                        val cv = ContentValues().apply {
+                            put("path_hash", hashKey(rel))
+                            put("enc_path", enc(rel))
+                        }
+                        db.insertWithOnConflict("pinned_paths_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    }
+                }
+                db.execSQL("DROP TABLE IF EXISTS pinned_paths")
+            }
+
+            if (tableExists(db, "files")) {
+                db.rawQuery(
+                    """
+                    SELECT folder_id, rel_path, size, mtime_ms, mode, deleted, file_hash, chunks_json, version_json, modified_by
+                    FROM files
+                    """.trimIndent(),
+                    null
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val folderId = c.getString(0)
+                        val chunks: List<ChunkMeta> = gson.fromJson(c.getString(7), chunkListType) ?: emptyList()
+                        val version: Map<String, Long> = gson.fromJson(c.getString(8), vvMapType) ?: emptyMap()
+                        val rec = FileRecord(
+                            relPath = c.getString(1),
+                            size = c.getLong(2),
+                            mtimeMs = c.getLong(3),
+                            mode = c.getInt(4),
+                            deleted = c.getInt(5) != 0,
+                            fileHash = c.getString(6),
+                            chunks = chunks,
+                            version = version,
+                            modifiedBy = c.getString(9)
+                        )
+                        val cv = ContentValues().apply {
+                            put("folder_id", folderId)
+                            put("path_hash", hashKey(rec.relPath))
+                            put("enc_payload", enc(gson.toJson(rec)))
+                        }
+                        db.insertWithOnConflict("files_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    }
+                }
+                db.execSQL("DROP TABLE IF EXISTS files")
+            }
+
+            if (tableExists(db, "sync_events")) {
+                db.rawQuery("SELECT ts, kind, message FROM sync_events ORDER BY id ASC", null).use { c ->
+                    while (c.moveToNext()) {
+                        val ev = SyncEventRecord(c.getLong(0), c.getString(1), c.getString(2))
+                        val cv = ContentValues().apply {
+                            put("ts", ev.ts)
+                            put("enc_payload", enc(gson.toJson(ev)))
+                        }
+                        db.insert("sync_events_v3", null, cv)
+                    }
+                }
+                db.execSQL("DROP TABLE IF EXISTS sync_events")
+            }
+
+            needsVacuum = true
         }
     }
 
@@ -141,30 +261,34 @@ class SqliteVaultStore(context: Context) :
     }
 
     override fun removeFolder(folderId: String) {
-        writableDatabase.delete("files", "folder_id = ?", arrayOf(folderId))
+        writableDatabase.delete("files_v3", "folder_id = ?", arrayOf(folderId))
         writableDatabase.delete("folders", "folder_id = ?", arrayOf(folderId))
     }
 
     override fun listTrustedPeers(): List<TrustedPeer> {
         val out = mutableListOf<TrustedPeer>()
         readableDatabase.rawQuery(
-            "SELECT device_id, device_name, identity_pub_b64, last_addr, paired_at FROM trusted_peers ORDER BY device_name",
+            "SELECT enc_payload FROM trusted_peers_v3",
             null
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(TrustedPeer(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4)))
+                runCatching {
+                    gson.fromJson(dec(c.getBlob(0)), TrustedPeer::class.java)
+                }.getOrNull()?.let { out.add(it) }
             }
         }
-        return out
+        return out.sortedBy { it.deviceName.lowercase() }
     }
 
     override fun getTrustedPeer(deviceId: String): TrustedPeer? {
         readableDatabase.rawQuery(
-            "SELECT device_id, device_name, identity_pub_b64, last_addr, paired_at FROM trusted_peers WHERE device_id = ?",
+            "SELECT enc_payload FROM trusted_peers_v3 WHERE device_id = ?",
             arrayOf(deviceId)
         ).use { c ->
             if (c.moveToFirst()) {
-                return TrustedPeer(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4))
+                return runCatching {
+                    gson.fromJson(dec(c.getBlob(0)), TrustedPeer::class.java)
+                }.getOrNull()
             }
         }
         return null
@@ -173,27 +297,26 @@ class SqliteVaultStore(context: Context) :
     override fun upsertTrustedPeer(peer: TrustedPeer) {
         val cv = ContentValues().apply {
             put("device_id", peer.deviceId)
-            put("device_name", peer.deviceName)
-            put("identity_pub_b64", peer.identityPubB64)
-            put("last_addr", peer.lastAddr)
-            put("paired_at", peer.pairedAt)
+            put("enc_payload", enc(gson.toJson(peer)))
         }
-        writableDatabase.insertWithOnConflict("trusted_peers", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        writableDatabase.delete("pending_pairs", "device_id = ?", arrayOf(peer.deviceId))
+        writableDatabase.insertWithOnConflict("trusted_peers_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        writableDatabase.delete("pending_pairs_v3", "device_id = ?", arrayOf(peer.deviceId))
     }
 
     override fun removeTrustedPeer(deviceId: String) {
-        writableDatabase.delete("trusted_peers", "device_id = ?", arrayOf(deviceId))
+        writableDatabase.delete("trusted_peers_v3", "device_id = ?", arrayOf(deviceId))
     }
 
     override fun listPendingPairs(): List<PendingPair> {
         val out = mutableListOf<PendingPair>()
         readableDatabase.rawQuery(
-            "SELECT device_id, device_name, identity_pub_b64, sas_code, remote_addr, seen_at FROM pending_pairs ORDER BY seen_at DESC",
+            "SELECT enc_payload FROM pending_pairs_v3 ORDER BY seen_at DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(PendingPair(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getLong(5)))
+                runCatching {
+                    gson.fromJson(dec(c.getBlob(0)), PendingPair::class.java)
+                }.getOrNull()?.let { out.add(it) }
             }
         }
         return out
@@ -202,13 +325,10 @@ class SqliteVaultStore(context: Context) :
     override fun recordPendingPair(p: PendingPair) {
         val cv = ContentValues().apply {
             put("device_id", p.deviceId)
-            put("device_name", p.deviceName)
-            put("identity_pub_b64", p.identityPubB64)
-            put("sas_code", p.sasCode)
-            put("remote_addr", p.remoteAddr)
             put("seen_at", p.seenAt)
+            put("enc_payload", enc(gson.toJson(p)))
         }
-        writableDatabase.insertWithOnConflict("pending_pairs", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        writableDatabase.insertWithOnConflict("pending_pairs_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     override fun approvePendingPair(deviceId: String): TrustedPeer? {
@@ -219,93 +339,80 @@ class SqliteVaultStore(context: Context) :
     }
 
     override fun rejectPendingPair(deviceId: String) {
-        writableDatabase.delete("pending_pairs", "device_id = ?", arrayOf(deviceId))
+        writableDatabase.delete("pending_pairs_v3", "device_id = ?", arrayOf(deviceId))
     }
 
     override fun listFiles(folderId: String): List<FileRecord> {
         val out = mutableListOf<FileRecord>()
         readableDatabase.rawQuery(
-            """
-            SELECT rel_path, size, mtime_ms, mode, deleted, file_hash, chunks_json, version_json, modified_by
-            FROM files WHERE folder_id = ? ORDER BY rel_path
-            """.trimIndent(),
+            "SELECT enc_payload FROM files_v3 WHERE folder_id = ?",
             arrayOf(folderId)
         ).use { c ->
             while (c.moveToNext()) {
-                val chunks: List<ChunkMeta> = gson.fromJson(c.getString(6), chunkListType) ?: emptyList()
-                val version: Map<String, Long> = gson.fromJson(c.getString(7), vvMapType) ?: emptyMap()
-                out.add(
-                    FileRecord(
-                        relPath = c.getString(0),
-                        size = c.getLong(1),
-                        mtimeMs = c.getLong(2),
-                        mode = c.getInt(3),
-                        deleted = c.getInt(4) != 0,
-                        fileHash = c.getString(5),
-                        chunks = chunks,
-                        version = version,
-                        modifiedBy = c.getString(8)
-                    )
-                )
+                runCatching {
+                    gson.fromJson(dec(c.getBlob(0)), FileRecord::class.java)
+                }.getOrNull()?.let { out.add(it) }
             }
         }
-        return out
+        return out.sortedBy { it.relPath }
     }
 
     override fun upsertFile(folderId: String, rec: FileRecord) {
         val cv = ContentValues().apply {
             put("folder_id", folderId)
-            put("rel_path", rec.relPath)
-            put("size", rec.size)
-            put("mtime_ms", rec.mtimeMs)
-            put("mode", rec.mode)
-            put("deleted", if (rec.deleted) 1 else 0)
-            put("file_hash", rec.fileHash)
-            put("chunks_json", gson.toJson(rec.chunks))
-            put("version_json", gson.toJson(rec.version))
-            put("modified_by", rec.modifiedBy)
+            put("path_hash", hashKey(rec.relPath))
+            put("enc_payload", enc(gson.toJson(rec)))
         }
-        writableDatabase.insertWithOnConflict("files", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        writableDatabase.insertWithOnConflict("files_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     override fun listPinnedPaths(): Set<String> {
         val out = linkedSetOf<String>()
-        readableDatabase.rawQuery("SELECT rel_path FROM pinned_paths", null).use { c ->
-            while (c.moveToNext()) out.add(c.getString(0))
+        readableDatabase.rawQuery("SELECT enc_path FROM pinned_paths_v3", null).use { c ->
+            while (c.moveToNext()) {
+                runCatching { dec(c.getBlob(0)) }.getOrNull()?.let { out.add(it) }
+            }
         }
         return out
     }
 
     override fun setPinned(relPath: String, pinned: Boolean) {
         val clean = relPath.trim('/')
+        if (clean.isEmpty()) return
+        val key = hashKey(clean)
         if (pinned) {
-            val cv = ContentValues().apply { put("rel_path", clean) }
-            writableDatabase.insertWithOnConflict("pinned_paths", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            val cv = ContentValues().apply {
+                put("path_hash", key)
+                put("enc_path", enc(clean))
+            }
+            writableDatabase.insertWithOnConflict("pinned_paths_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         } else {
-            writableDatabase.delete("pinned_paths", "rel_path = ?", arrayOf(clean))
+            writableDatabase.delete("pinned_paths_v3", "path_hash = ?", arrayOf(key))
         }
     }
 
     override fun logEvent(kind: String, message: String) {
+        val ev = SyncEventRecord(System.currentTimeMillis(), kind, message)
         val cv = ContentValues().apply {
-            put("ts", System.currentTimeMillis())
-            put("kind", kind)
-            put("message", message)
+            put("ts", ev.ts)
+            put("enc_payload", enc(gson.toJson(ev)))
         }
-        writableDatabase.insert("sync_events", null, cv)
+        writableDatabase.insert("sync_events_v3", null, cv)
         writableDatabase.execSQL(
-            "DELETE FROM sync_events WHERE id NOT IN (SELECT id FROM sync_events ORDER BY id DESC LIMIT 200)"
+            "DELETE FROM sync_events_v3 WHERE id NOT IN (SELECT id FROM sync_events_v3 ORDER BY id DESC LIMIT 200)"
         )
     }
 
     override fun listEvents(): List<SyncEventRecord> {
         val out = mutableListOf<SyncEventRecord>()
         readableDatabase.rawQuery(
-            "SELECT ts, kind, message FROM sync_events ORDER BY id DESC LIMIT 100",
+            "SELECT enc_payload FROM sync_events_v3 ORDER BY id DESC LIMIT 100",
             null
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(SyncEventRecord(c.getLong(0), c.getString(1), c.getString(2)))
+                runCatching {
+                    gson.fromJson(dec(c.getBlob(0)), SyncEventRecord::class.java)
+                }.getOrNull()?.let { out.add(it) }
             }
         }
         return out

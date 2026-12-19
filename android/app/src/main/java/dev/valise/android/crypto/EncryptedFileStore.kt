@@ -36,6 +36,7 @@ class EncryptedFileStore private constructor(
 ) {
     companion object {
         private val MAGIC = byteArrayOf('V'.code.toByte(), 'L'.code.toByte(), 'S'.code.toByte(), '1'.code.toByte())
+        private val MAGIC_BYTES = byteArrayOf('V'.code.toByte(), 'L'.code.toByte(), 'S'.code.toByte(), '2'.code.toByte())
         private const val KEY_ALIAS = "valise_cache_aes256"
         private const val PLAIN_BLOCK_SIZE = 64 * 1024
 
@@ -221,4 +222,47 @@ class EncryptedFileStore private constructor(
         }
         return out
     }
+
+    /**
+     * Encrypts a small metadata/catalog payload ("VLS2" || 12B IV || AES-256-GCM ciphertext+tag).
+     */
+    fun encryptBytes(plain: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        if (hardwareBacked) {
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        } else {
+            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+        }
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plain)
+        val out = ByteArray(4 + iv.size + ct.size)
+        System.arraycopy(MAGIC_BYTES, 0, out, 0, 4)
+        System.arraycopy(iv, 0, out, 4, iv.size)
+        System.arraycopy(ct, 0, out, 4 + iv.size, ct.size)
+        return out
+    }
+
+    /**
+     * Decrypts a "VLS2" encrypted metadata payload (falls back to raw bytes if legacy unencrypted).
+     */
+    fun decryptBytes(blob: ByteArray): ByteArray {
+        if (blob.size < 4 + 12 + 16 ||
+            blob[0] != MAGIC_BYTES[0] ||
+            blob[1] != MAGIC_BYTES[1] ||
+            blob[2] != MAGIC_BYTES[2] ||
+            blob[3] != MAGIC_BYTES[3]
+        ) {
+            return blob
+        }
+        val iv = blob.copyOfRange(4, 16)
+        val ct = blob.copyOfRange(16, blob.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+        return cipher.doFinal(ct)
+    }
+
+    fun encryptString(text: String): ByteArray = encryptBytes(text.toByteArray(Charsets.UTF_8))
+
+    fun decryptString(blob: ByteArray): String = String(decryptBytes(blob), Charsets.UTF_8)
 }

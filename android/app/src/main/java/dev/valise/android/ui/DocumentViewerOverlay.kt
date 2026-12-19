@@ -78,7 +78,7 @@ fun isTextFileName(name: String): Boolean =
 @Composable
 fun DocumentViewerOverlay(
     item: DriveBrowserItem,
-    vaultDir: File,
+    resolveFile: (String) -> File?,
     fileCrypto: EncryptedFileStore?,
     onClose: () -> Unit,
     onRequestDownload: (DriveBrowserItem, onReady: () -> Unit) -> Unit,
@@ -90,15 +90,15 @@ fun DocumentViewerOverlay(
     BackHandler { onClose() }
 
     val ctx = LocalContext.current
-    val localFile = remember(item.relPath) { File(vaultDir, item.relPath) }
-    var fileReady by remember(item.relPath) { mutableStateOf(localFile.isFile) }
+    var localFile by remember(item.relPath) { mutableStateOf(resolveFile(item.relPath)) }
+    val fileReady = localFile?.isFile == true
     var downloadRequested by remember(item.relPath) { mutableStateOf(false) }
 
     LaunchedEffect(item.relPath, fileReady) {
         if (!fileReady && !downloadRequested) {
             downloadRequested = true
             onRequestDownload(item) {
-                fileReady = localFile.isFile
+                localFile = resolveFile(item.relPath)
             }
         }
     }
@@ -122,11 +122,12 @@ fun DocumentViewerOverlay(
     val renderMutex = remember(item.relPath) { Any() }
 
     // Load text into RAM
-    LaunchedEffect(item.relPath, fileReady, isPdf) {
-        if (!fileReady || isPdf) return@LaunchedEffect
+    LaunchedEffect(item.relPath, localFile, isPdf) {
+        val f = localFile ?: return@LaunchedEffect
+        if (!f.isFile || isPdf) return@LaunchedEffect
         val res = withContext(Dispatchers.IO) {
             runCatching {
-                val bytes = if (fileCrypto != null) fileCrypto.readDecryptedBytes(localFile) else localFile.readBytes()
+                val bytes = if (fileCrypto != null) fileCrypto.readDecryptedBytes(f) else f.readBytes()
                 val maxChars = 256 * 1024
                 if (bytes.size > maxChars) {
                     Pair(String(bytes, 0, maxChars, Charsets.UTF_8), true)
@@ -144,14 +145,15 @@ fun DocumentViewerOverlay(
     }
 
     // Open PDF renderer via short-lived private temp file (deleted immediately on dispose)
-    DisposableEffect(item.relPath, fileReady, isPdf) {
-        if (fileReady && isPdf) {
+    DisposableEffect(item.relPath, localFile, isPdf) {
+        val f = localFile
+        if (f != null && f.isFile && isPdf) {
             runCatching {
                 val tmpDir = File(ctx.cacheDir, "pdf_tmp").apply { mkdirs() }
                 val tmp = File(tmpDir, "${UUID.randomUUID()}.pdf")
                 tmp.outputStream().use { out ->
-                    if (fileCrypto != null) fileCrypto.copyDecryptedTo(localFile, out)
-                    else localFile.inputStream().use { it.copyTo(out) }
+                    if (fileCrypto != null) fileCrypto.copyDecryptedTo(f, out)
+                    else f.inputStream().use { it.copyTo(out) }
                 }
                 val pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
                 val renderer = PdfRenderer(pfd)

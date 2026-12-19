@@ -93,7 +93,7 @@ private fun decodeRotatedBitmap(file: File, fileCrypto: EncryptedFileStore?, max
 fun ImageViewerOverlay(
     images: List<DriveBrowserItem>,
     initialIndex: Int,
-    vaultDir: File,
+    resolveFile: (String) -> File?,
     fileCrypto: EncryptedFileStore?,
     onClose: () -> Unit,
     onRequestDownload: (DriveBrowserItem, () -> Unit) -> Unit,
@@ -127,7 +127,6 @@ fun ImageViewerOverlay(
             modifier = Modifier.fillMaxSize()
         ) { page ->
             val item = images[page]
-            val localFile = remember(item.relPath) { File(vaultDir, item.relPath) }
             var bitmap by remember(item.relPath, reloadNonce) { mutableStateOf<Bitmap?>(null) }
             var loading by remember(item.relPath, reloadNonce) { mutableStateOf(true) }
             var scale by remember(page) { mutableFloatStateOf(1f) }
@@ -135,7 +134,8 @@ fun ImageViewerOverlay(
 
             LaunchedEffect(item.relPath, reloadNonce) {
                 loading = true
-                if (localFile.isFile) {
+                val localFile = resolveFile(item.relPath)
+                if (localFile != null && localFile.isFile) {
                     bitmap = withContext(Dispatchers.IO) { decodeRotatedBitmap(localFile, fileCrypto) }
                     loading = false
                 } else {

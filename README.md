@@ -20,7 +20,7 @@ Valise replaces cloud drives (Proton Drive, Dropbox, Google Drive) with a fast, 
 - **Stealth by default:** Devices stay hidden from Wi-Fi discovery until you flip **Discoverable on Wi-Fi** on for a 3-minute pairing window (auto-reverts to Stealth after pairing).
 - **Clean 3-tab UX (`Files` · `Sync` · `Pairing`):** Proton Drive–clean file browser on Desktop and Android with on-demand catalog browsing, encrypted mobile cache, **Available offline** pinning, **Store locally** (`Downloads/Valise`), and an in-app fullscreen zoomable photo viewer.
 - **End-to-end authenticated encryption (`valise-v2`):** Noise-style handshake (ephemeral **ECDH P-256** → **HKDF-SHA256** → **AES-256-GCM** encrypted device identities & **ECDSA P-256** signatures → 6-digit SAS verification).
-- **Hardware-backed Android protection:** Hardware `AndroidKeyStore` ECDSA P-256 device identity, hardware-backed streaming **AES-256-GCM (`VLS1`)** on-device cache, RAM-only image decoding, and optional Biometric/PIN App Lock.
+- **Hardware-backed Android protection:** Hardware `AndroidKeyStore` ECDSA P-256 device identity, encrypted catalog database (`VLS2` AES-256-GCM) with opaque content-addressed encrypted blobs (`VLS1` — zero plaintext filenames or folder trees on Android disk), RAM-only thumbnails/image decoding, in-app PDF/text viewer, and optional Biometric/PIN App Lock.
 - **Resumable delta sync:** FastCDC content-defined chunking (16K–256K blocks), disk-staged resumable transfers, empty-folder sync, multi-master version vectors, non-destructive conflict copies, and `.valise-trash/` recovery.
 
 ---
@@ -91,7 +91,7 @@ Build the signed, R8-minified release APK (reads version from [`VERSION`](VERSIO
 gradle -p android assembleRelease
 ```
 
-Install `android/app/build/outputs/apk/release/valise-v0.9.2.apk` on your phone, open **Pairing**, toggle **Discoverable on Wi-Fi** on one device, tap **Pair** on the other, and confirm the matching 6-digit verification code.
+Install `android/app/build/outputs/apk/release/valise-v0.9.3.apk` on your phone, open **Pairing**, toggle **Discoverable on Wi-Fi** on one device, tap **Pair** on the other, and confirm the matching 6-digit verification code.
 
 ---
 

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="28dp"
+    android:height="28dp"
+    android:viewportWidth="68"
+    android:viewportHeight="68">
+    <!-- Tightly cropped Valise Vault Monogram (Logo 02) for crisp inline headers -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#C5A164"
+        android:strokeWidth="4.2"
+        android:strokeLineJoin="round"
+        android:pathData="M15,3 H53 L65,15 V53 L53,65 H15 L3,53 V15 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#C5A164"
+        android:strokeWidth="4.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M17,19 L34,51 L51,19" />
+    <path
+        android:fillColor="#DFC28C"
+        android:pathData="M25.7,17 H42.3 A1.2,1.2 0 0,1 43.5,18.2 V20.0 A1.2,1.2 0 0,1 42.3,21.2 H25.7 A1.2,1.2 0 0,1 24.5,20.0 V18.2 A1.2,1.2 0 0,1 25.7,17 Z" />
+    <path
+        android:fillColor="#C5A164"
+        android:pathData="M29.7,25.5 H38.3 A1.2,1.2 0 0,1 39.5,26.7 V28.5 A1.2,1.2 0 0,1 38.3,29.7 H29.7 A1.2,1.2 0 0,1 28.5,28.5 V26.7 A1.2,1.2 0 0,1 29.7,25.5 Z" />
+</vector>

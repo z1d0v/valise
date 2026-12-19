@@ -17,7 +17,7 @@ import java.io.File
 object LocalStorageExporter {
 
     /**
-     * Save a decrypted copy from Valise's encrypted internal cache into Android's standard user
+     * Save a decrypted copy from Valise's encrypted internal blob store into Android's standard user
      * filesystem (`Downloads/Valise/...`) via scoped MediaStore — zero special permissions needed.
      */
     fun storeLocally(
@@ -26,8 +26,9 @@ object LocalStorageExporter {
         relPath: String,
         fileCrypto: EncryptedFileStore? = null
     ): String {
-        val fileName = cachedFile.name
-        val subDir = relPath.substringBeforeLast('/', "")
+        val cleanRel = relPath.trim('/')
+        val fileName = cleanRel.substringAfterLast('/').ifBlank { cachedFile.name }
+        val subDir = cleanRel.substringBeforeLast('/', "")
         val mime = guessMime(fileName)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -56,7 +57,7 @@ object LocalStorageExporter {
         } else {
             @Suppress("DEPRECATION")
             val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val target = File(File(base, "Valise"), relPath)
+            val target = File(File(base, "Valise"), cleanRel)
             target.parentFile?.mkdirs()
             target.outputStream().use { out ->
                 if (fileCrypto != null) fileCrypto.copyDecryptedTo(cachedFile, out)
@@ -67,15 +68,14 @@ object LocalStorageExporter {
     }
 
     /**
-     * Import a user-picked file directly into Valise's encrypted self-contained Drive.
+     * Import a user-picked file directly into Valise's opaque encrypted blob vault & catalog DB.
      */
     fun importContentUri(
         context: Context,
         uri: Uri,
-        destDir: File,
-        fileCrypto: EncryptedFileStore? = null
-    ): File {
-        destDir.mkdirs()
+        targetDirRel: String,
+        syncEngine: SyncEngine
+    ): FileRecord {
         var displayName = "file_${System.currentTimeMillis()}"
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) {
@@ -86,27 +86,23 @@ object LocalStorageExporter {
                 }
             }
         }
-        val safeName = displayName.replace('/', '_').replace('\\', '_')
-        val dst = File(destDir, safeName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            if (fileCrypto != null) {
-                fileCrypto.writeEncryptedFromStream(input, dst)
-            } else {
-                dst.outputStream().use { out -> input.copyTo(out) }
-            }
+        val safeName = displayName.replace('/', '_').replace('\\', '_').trim().ifBlank { "file_${System.currentTimeMillis()}" }
+        val cleanParent = targetDirRel.trim('/')
+        val relPath = if (cleanParent.isEmpty()) safeName else "$cleanParent/$safeName"
+        return context.contentResolver.openInputStream(uri)?.use { input ->
+            syncEngine.importStreamToVault(relPath, input)
         } ?: throw IllegalStateException("Unable to read selected file")
-        return dst
     }
 
     /**
      * Recursively import an existing user-picked folder (SAF OpenDocumentTree) into Valise's
-     * encrypted self-contained Drive, preserving subfolders (including empty ones).
+     * encrypted catalog & opaque blob store, preserving subfolders (including empty ones).
      */
     fun importFolderTreeUri(
         context: Context,
         treeUri: Uri,
-        targetParentDir: File,
-        fileCrypto: EncryptedFileStore? = null
+        targetDirRel: String,
+        syncEngine: SyncEngine
     ): Pair<String, Int> {
         val resolver = context.contentResolver
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -129,10 +125,12 @@ object LocalStorageExporter {
         }
 
         val safeRootName = rootName.replace('/', '_').replace('\\', '_').trim().ifBlank { "Folder" }
-        val rootDest = File(targetParentDir, safeRootName).apply { mkdirs() }
+        val cleanParent = targetDirRel.trim('/')
+        val rootRel = if (cleanParent.isEmpty()) safeRootName else "$cleanParent/$safeRootName"
+        syncEngine.createFolder(rootRel)
         var filesImported = 0
 
-        fun walk(parentDocId: String, destDir: File) {
+        fun walk(parentDocId: String, currentRel: String) {
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             val projection = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -146,20 +144,16 @@ object LocalStorageExporter {
                     val mime = cursor.getString(2) ?: ""
                     val safeName = rawName.replace('/', '_').replace('\\', '_').trim()
                     if (safeName.isEmpty() || safeName == "." || safeName == "..") continue
+                    val childRel = "$currentRel/$safeName"
 
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        val subDir = File(destDir, safeName).apply { mkdirs() }
-                        walk(childId, subDir)
+                        syncEngine.createFolder(childRel)
+                        walk(childId, childRel)
                     } else {
                         val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                        val dstFile = File(destDir, safeName)
                         runCatching {
                             resolver.openInputStream(childUri)?.use { input ->
-                                if (fileCrypto != null) {
-                                    fileCrypto.writeEncryptedFromStream(input, dstFile)
-                                } else {
-                                    dstFile.outputStream().use { out -> input.copyTo(out) }
-                                }
+                                syncEngine.importStreamToVault(childRel, input)
                                 filesImported++
                             }
                         }
@@ -168,19 +162,23 @@ object LocalStorageExporter {
             }
         }
 
-        walk(rootDocId, rootDest)
+        walk(rootDocId, rootRel)
         return Pair(safeRootName, filesImported)
     }
 
     private fun prepareReadableTemp(
         context: Context,
         cachedFile: File,
+        displayName: String,
         fileCrypto: EncryptedFileStore?
     ): File {
-        if (fileCrypto == null || !fileCrypto.isEncryptedFile(cachedFile)) return cachedFile
+        val safeName = displayName.replace('/', '_').replace('\\', '_').trim().ifBlank { cachedFile.name }
         val tmpDir = File(context.cacheDir, "open_tmp").apply { mkdirs() }
-        val outFile = File(tmpDir, cachedFile.name)
-        outFile.outputStream().use { out -> fileCrypto.copyDecryptedTo(cachedFile, out) }
+        val outFile = File(tmpDir, safeName)
+        outFile.outputStream().use { out ->
+            if (fileCrypto != null) fileCrypto.copyDecryptedTo(cachedFile, out)
+            else cachedFile.inputStream().use { it.copyTo(out) }
+        }
         return outFile
     }
 
@@ -191,8 +189,13 @@ object LocalStorageExporter {
         if (pdfDir.exists()) pdfDir.deleteRecursively()
     }
 
-    fun openCachedFile(context: Context, file: File, fileCrypto: EncryptedFileStore? = null) {
-        val readable = prepareReadableTemp(context, file, fileCrypto)
+    fun openCachedFile(
+        context: Context,
+        file: File,
+        displayName: String,
+        fileCrypto: EncryptedFileStore? = null
+    ) {
+        val readable = prepareReadableTemp(context, file, displayName, fileCrypto)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", readable)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, guessMime(readable.name))
@@ -202,8 +205,13 @@ object LocalStorageExporter {
         context.startActivity(Intent.createChooser(intent, "Open ${readable.name}"))
     }
 
-    fun shareCachedFile(context: Context, file: File, fileCrypto: EncryptedFileStore? = null) {
-        val readable = prepareReadableTemp(context, file, fileCrypto)
+    fun shareCachedFile(
+        context: Context,
+        file: File,
+        displayName: String,
+        fileCrypto: EncryptedFileStore? = null
+    ) {
+        val readable = prepareReadableTemp(context, file, displayName, fileCrypto)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", readable)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = guessMime(readable.name)

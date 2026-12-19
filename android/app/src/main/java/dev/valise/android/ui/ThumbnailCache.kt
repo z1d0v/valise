@@ -88,14 +88,15 @@ object ThumbnailCache {
 
 @Composable
 fun rememberEncryptedThumbnail(
-    file: File,
+    file: File?,
     fileCrypto: EncryptedFileStore?,
     isCached: Boolean,
     targetPx: Int = 220
 ): Bitmap? {
-    var bmp by remember(file.absolutePath, isCached, targetPx) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(file.absolutePath, isCached, targetPx) {
-        if (!isCached || !file.isFile) {
+    val pathKey = file?.absolutePath
+    var bmp by remember(pathKey, isCached, targetPx) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(pathKey, isCached, targetPx) {
+        if (!isCached || file == null || !file.isFile) {
             bmp = null
             return@LaunchedEffect
         }

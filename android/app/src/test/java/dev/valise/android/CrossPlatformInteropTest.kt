@@ -476,4 +476,132 @@ class CrossPlatformInteropTest {
             phoneData.deleteRecursively()
         }
     }
+
+    @Test
+    fun testOpaqueEncryptedBlobVaultAndLegacyMigrationWithRust() {
+        val rustBin = findRustValiseBinary()
+        assertTrue("Rust binary must be built before interop test", rustBin.exists())
+
+        val srvData = Files.createTempDirectory("lv-op-srv").toFile()
+        val srvVault = File(srvData, "vault").apply { mkdirs() }
+        val phoneData = Files.createTempDirectory("lv-op-phone").toFile()
+        val phoneVault = File(phoneData, "vault").apply { mkdirs() }
+
+        // Seed server with a confidential document
+        File(srvVault, "FromServer").mkdirs()
+        File(srvVault, "FromServer/passport_notes.txt").writeText("CONFIDENTIAL-SERVER-RECORD-42")
+
+        val syncPort = ServerSocket(0).use { it.localPort }
+        val apiPort = ServerSocket(0).use { it.localPort }
+        assertEquals(
+            0,
+            ProcessBuilder(rustBin.absolutePath, "--data-dir", srvData.absolutePath, "folder", "add", "vault", srvVault.absolutePath)
+                .redirectErrorStream(true).start().waitFor()
+        )
+        val daemon = ProcessBuilder(
+            rustBin.absolutePath, "--data-dir", srvData.absolutePath,
+            "daemon", "--name", "omarchy-srv", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
+        ).redirectErrorStream(true).start()
+
+        try {
+            var ready = false
+            for (i in 0 until 40) {
+                try {
+                    java.net.Socket("127.0.0.1", syncPort).close()
+                    ready = true
+                    break
+                } catch (_: Exception) {
+                    Thread.sleep(100)
+                }
+            }
+            assertTrue(ready)
+
+            val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
+            val fileCrypto = EncryptedFileStore.loadOrCreateFileBacked(phoneData)
+            val phoneStore = VaultStore(File(phoneData, "state.json"))
+            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+
+            // Verify VLS2 catalog payload encryption hides plaintext metadata
+            val encMeta = fileCrypto.encryptString("Private/tax_2026.pdf")
+            assertTrue("VLS2 ciphertext must start with VLS2", String(encMeta, 0, 4) == "VLS2")
+            assertTrue("VLS2 ciphertext must not leak filename", !String(encMeta).contains("tax_2026"))
+            assertEquals("Private/tax_2026.pdf", fileCrypto.decryptString(encMeta))
+
+            // Seed legacy mirrored files/folders on Android prior to migration
+            File(phoneVault, "Legacy").mkdirs()
+            File(phoneVault, "EmptyLegacy").mkdirs()
+            fileCrypto.writeEncryptedFromStream(
+                "MIGRATED-SECRET-123".byteInputStream(),
+                File(phoneVault, "Legacy/secret.txt")
+            )
+
+            val engine = SyncEngine(phoneId, "android-opaque", phoneStore, fileCrypto, opaqueBlobMode = true)
+            engine.migrateLegacyMirroredFilesToBlobs()
+
+            // Legacy plaintext folder names must be completely gone from Android disk!
+            assertTrue(!File(phoneVault, "Legacy").exists())
+            assertTrue(!File(phoneVault, "EmptyLegacy").exists())
+            assertTrue(File(phoneVault, "blobs").isDirectory)
+
+            // Import new file & create empty folder directly in opaque DB mode
+            engine.importStreamToVault("Private/tax_2026.txt", "TAX-FILING-BODY-2026".byteInputStream())
+            engine.createFolder("Receipts/2026")
+            assertTrue(!File(phoneVault, "Private").exists())
+            assertTrue(!File(phoneVault, "Receipts").exists())
+
+            // Even if an unrelated OS directory existed in vault root, database-only browseDrive ignores it!
+            File(phoneVault, "DCIM").mkdirs()
+            val rootNamesBeforeSync = engine.browseDrive("").map { it.name }
+            assertTrue("OS directory DCIM must never appear in database-only vault", "DCIM" !in rootNamesBeforeSync)
+            assertEquals(listOf("EmptyLegacy", "Legacy", "Private", "Receipts"), rootNamesBeforeSync)
+            File(phoneVault, "DCIM").deleteRecursively()
+
+            // Sync with live Rust daemon (selective catalog mode)
+            val r1 = engine.syncWithPeer("127.0.0.1", syncPort, trustPeerNow = true, selectiveCatalogOnly = true)
+            assertTrue(r1.trusted)
+            assertEquals(0, r1.filesPulled)
+            assertEquals(2, r1.filesPushed)
+
+            // Rust server received normal readable folders & decrypted files!
+            assertEquals("MIGRATED-SECRET-123", File(srvVault, "Legacy/secret.txt").readText())
+            assertEquals("TAX-FILING-BODY-2026", File(srvVault, "Private/tax_2026.txt").readText())
+            assertTrue(File(srvVault, "EmptyLegacy").isDirectory)
+            assertTrue(File(srvVault, "Receipts/2026").isDirectory)
+
+            // On-demand download of server file stores it ONLY as opaque VLS1 blob!
+            val r2 = engine.syncWithPeer(
+                "127.0.0.1", syncPort,
+                trustPeerNow = false,
+                selectiveCatalogOnly = true,
+                onlyRelPath = "FromServer/passport_notes.txt"
+            )
+            assertEquals(1, r2.filesPulled)
+            assertTrue(!File(phoneVault, "FromServer").exists())
+            val blob = engine.resolveCachedFile("FromServer/passport_notes.txt")
+            assertTrue("Expected opaque blob on disk", blob != null && blob.isFile && blob.name.endsWith(".vls"))
+            val rawBlob = blob!!.readBytes()
+            assertEquals("VLS1", String(rawBlob, 0, 4))
+            assertTrue(!String(rawBlob).contains("CONFIDENTIAL-SERVER-RECORD"))
+            assertEquals("CONFIDENTIAL-SERVER-RECORD-42", String(fileCrypto.readDecryptedBytes(blob)))
+
+            // Rename & move in opaque mode is O(1) metadata + syncs cleanly to Rust!
+            engine.renameDriveEntry("Private/tax_2026.txt", "tax_final.txt")
+            engine.moveDriveEntry("Private/tax_final.txt", "Receipts/2026")
+            val r3 = engine.syncWithPeer("127.0.0.1", syncPort, trustPeerNow = false, selectiveCatalogOnly = true)
+            assertTrue(r3.trusted)
+            assertEquals("TAX-FILING-BODY-2026", File(srvVault, "Receipts/2026/tax_final.txt").readText())
+            assertTrue(!File(srvVault, "Private/tax_2026.txt").exists())
+
+            // Delete removes catalog entry and garbage-collects unreferenced blob!
+            val blobBeforeDelete = engine.resolveCachedFile("Receipts/2026/tax_final.txt")
+            assertTrue(blobBeforeDelete != null && blobBeforeDelete.isFile)
+            engine.deleteDriveEntry("Receipts/2026/tax_final.txt")
+            assertTrue("Deleted file blob must be garbage-collected", !blobBeforeDelete!!.exists())
+        } finally {
+            daemon.destroyForcibly()
+            daemon.waitFor()
+            srvData.deleteRecursively()
+            phoneData.deleteRecursively()
+        }
+    }
 }

@@ -12,6 +12,8 @@ import dev.valise.android.crypto.FRAME_TYPE_CONTROL
 import dev.valise.android.crypto.handshakeClient
 import dev.valise.android.crypto.handshakeServer
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -21,6 +23,7 @@ import java.util.UUID
 
 private const val TRASH_DIR = ".valise-trash"
 private const val STAGE_DIR = ".valise-stage"
+private const val BLOBS_DIR = "blobs"
 private const val TMP_PREFIX = ".valise-tmp."
 private const val BLOCK_BATCH_SIZE = 32
 
@@ -65,11 +68,29 @@ private data class FolderOfferWire(
     @SerializedName("sync_mode") val syncMode: String
 )
 
+private class TeeInputStream(
+    private val src: InputStream,
+    private val sink: OutputStream
+) : InputStream() {
+    override fun read(): Int {
+        val b = src.read()
+        if (b >= 0) sink.write(b)
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = src.read(b, off, len)
+        if (n > 0) sink.write(b, off, n)
+        return n
+    }
+}
+
 class SyncEngine(
     private val identity: DeviceIdentity,
     private val deviceName: String,
     private val store: VaultStoreApi,
-    private val fileCrypto: EncryptedFileStore? = null
+    private val fileCrypto: EncryptedFileStore? = null,
+    val opaqueBlobMode: Boolean = false
 ) {
     private val gson = Gson()
 
@@ -77,9 +98,308 @@ class SyncEngine(
         store.listFolders().firstOrNull { it.folderId == DEFAULT_VAULT_ID }
             ?: store.listFolders().firstOrNull()
 
+    private fun blobsDir(root: File): File = File(root, BLOBS_DIR)
+
+    private fun blobFileForHash(root: File, fileHash: String): File? {
+        if (fileHash.isEmpty() || !fileHash.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return null
+        }
+        return File(blobsDir(root), "$fileHash.vls")
+    }
+
     /**
-     * Build a Proton-Drive-style directory listing combining the complete synced catalog
-     * (including remote-only files not yet downloaded) and local cached/empty folders.
+     * Resolves the local storage File for a catalog record (opaque `blobs/<sha256>.vls` when
+     * `opaqueBlobMode = true`, or mirrored path in legacy/test mode).
+     */
+    fun resolveLocalFile(folder: FolderConfig, rec: FileRecord): File? {
+        if (rec.deleted || rec.isDirEntry()) return null
+        val root = File(folder.localPath)
+        return if (opaqueBlobMode) {
+            blobFileForHash(root, rec.fileHash)
+        } else {
+            runCatching { safeResolve(root, rec.relPath) }.getOrNull()
+        }
+    }
+
+    /**
+     * Returns the locally cached encrypted File for `relPath` if present on disk, or null if remote-only.
+     */
+    fun resolveCachedFile(relPath: String): File? {
+        val folder = primaryVaultFolder() ?: return null
+        val clean = relPath.trim('/')
+        if (clean.isEmpty()) return null
+        val rec = store.listFiles(folder.folderId).firstOrNull { !it.deleted && it.relPath == clean }
+        if (rec != null) {
+            val f = resolveLocalFile(folder, rec)
+            if (f != null && f.isFile) return f
+        }
+        if (!opaqueBlobMode) {
+            val fallback = runCatching { safeResolve(File(folder.localPath), clean) }.getOrNull()
+            if (fallback != null && fallback.isFile) return fallback
+        }
+        return null
+    }
+
+    /**
+     * Returns (cachedFileCount, totalDiskBytes) across the primary vault.
+     */
+    fun cachedStorageSummary(): Pair<Int, Long> {
+        val folder = primaryVaultFolder() ?: return Pair(0, 0L)
+        val active = store.listFiles(folder.folderId).filter { !it.deleted && !it.isDirEntry() }
+        var cachedCount = 0
+        val uniqueFiles = linkedSetOf<String>()
+        var totalBytes = 0L
+        for (rec in active) {
+            val f = resolveLocalFile(folder, rec)
+            if (f != null && f.isFile) {
+                cachedCount++
+                if (uniqueFiles.add(f.absolutePath)) {
+                    totalBytes += f.length()
+                }
+            }
+        }
+        return Pair(cachedCount, totalBytes)
+    }
+
+    /**
+     * Removes unpinned cached blobs/files from local phone storage while keeping them in the catalog.
+     */
+    fun clearUnpinnedCache(): Int {
+        val folder = primaryVaultFolder() ?: return 0
+        val active = store.listFiles(folder.folderId).filter { !it.deleted && !it.isDirEntry() }
+        val pins = store.listPinnedPaths()
+        fun isPinned(rel: String): Boolean = rel in pins || pins.any { rel.startsWith("$it/") }
+
+        if (opaqueBlobMode) {
+            val pinnedHashes = active
+                .filter { isPinned(it.relPath) }
+                .map { it.fileHash }
+                .toHashSet()
+            var freed = 0
+            val toDeleteBlobs = linkedSetOf<File>()
+            for (rec in active) {
+                if (isPinned(rec.relPath)) continue
+                val f = resolveLocalFile(folder, rec)
+                if (f != null && f.isFile) {
+                    if (rec.fileHash !in pinnedHashes) {
+                        toDeleteBlobs.add(f)
+                        freed++
+                    }
+                }
+            }
+            toDeleteBlobs.forEach { runCatching { it.delete() } }
+            return freed
+        } else {
+            var freed = 0
+            for (rec in active) {
+                if (isPinned(rec.relPath)) continue
+                val f = resolveLocalFile(folder, rec)
+                if (f != null && f.isFile) {
+                    f.delete()
+                    freed++
+                }
+            }
+            return freed
+        }
+    }
+
+    private fun gcUnreferencedBlobs(folder: FolderConfig) {
+        if (!opaqueBlobMode) return
+        val root = File(folder.localPath)
+        val bDir = blobsDir(root)
+        if (!bDir.isDirectory) return
+        val activeHashes = store.listFiles(folder.folderId)
+            .filter { !it.deleted && !it.isDirEntry() && it.fileHash.isNotEmpty() }
+            .map { "${it.fileHash}.vls" }
+            .toHashSet()
+        bDir.listFiles()?.forEach { f ->
+            if (f.isFile && !f.name.startsWith(TMP_PREFIX) && f.name !in activeHashes) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    /**
+     * One-time upgrade migration: converts any legacy mirrored folders/files inside Android's private
+     * `filesDir/vault/` into opaque `blobs/<sha256>.vls` + encrypted catalog records, removing all
+     * plaintext file/folder names from Android disk.
+     */
+    fun migrateLegacyMirroredFilesToBlobs() {
+        if (!opaqueBlobMode) return
+        val folder = primaryVaultFolder() ?: return
+        val root = File(folder.localPath)
+        if (!root.isDirectory) return
+        blobsDir(root).mkdirs()
+
+        val legacyTop = root.listFiles()?.filter { child ->
+            child.name != BLOBS_DIR && child.name != STAGE_DIR && !child.name.startsWith(TMP_PREFIX)
+        } ?: return
+        if (legacyTop.isEmpty()) return
+
+        val existingByPath = store.listFiles(folder.folderId).associateBy { it.relPath }
+
+        for (entry in legacyTop) {
+            if (entry.name == TRASH_DIR) {
+                runCatching { entry.deleteRecursively() }
+                continue
+            }
+            entry.walkTopDown().forEach { item ->
+                val rel = runCatching { item.relativeTo(root).path.replace('\\', '/').trim('/') }.getOrNull()
+                if (rel.isNullOrEmpty()) return@forEach
+                if (item.isDirectory) {
+                    val prev = existingByPath[rel]
+                    if (prev == null || prev.deleted) {
+                        val nextVer = if (prev != null) incrementVv(prev.version, identity.deviceId) else mapOf(identity.deviceId to 1L)
+                        store.upsertFile(
+                            folder.folderId,
+                            FileRecord(
+                                relPath = rel,
+                                size = 0L,
+                                mtimeMs = item.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                                mode = DIR_MODE,
+                                deleted = false,
+                                fileHash = DIR_MARKER_HASH,
+                                chunks = emptyList(),
+                                version = nextVer,
+                                modifiedBy = identity.deviceId
+                            )
+                        )
+                    }
+                } else if (item.isFile) {
+                    runCatching {
+                        val mtime = item.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                        val input = if (fileCrypto != null) fileCrypto.openDecryptedStream(item) else item.inputStream().buffered()
+                        input.use { stream ->
+                            importStreamToVault(rel, stream, mtime)
+                        }
+                    }
+                }
+            }
+            runCatching { entry.deleteRecursively() }
+        }
+    }
+
+    /**
+     * Creates a folder directly inside the encrypted vault catalog (zero plaintext folder created on disk in opaque mode).
+     */
+    fun createFolder(relPath: String): FileRecord {
+        val folder = primaryVaultFolder() ?: throw IllegalStateException("Vault not initialized")
+        val clean = relPath.trim('/')
+        require(clean.isNotEmpty() && !clean.startsWith("/") && !clean.contains("..") && !clean.contains("\\")) {
+            "Invalid folder path: $relPath"
+        }
+        val existing = store.listFiles(folder.folderId).associateBy { it.relPath }
+        val prev = existing[clean]
+        if (prev != null && !prev.deleted && prev.isDirEntry()) {
+            return prev
+        }
+        val nextVer = if (prev != null) incrementVv(prev.version, identity.deviceId) else mapOf(identity.deviceId to 1L)
+        val rec = FileRecord(
+            relPath = clean,
+            size = 0L,
+            mtimeMs = System.currentTimeMillis(),
+            mode = DIR_MODE,
+            deleted = false,
+            fileHash = DIR_MARKER_HASH,
+            chunks = emptyList(),
+            version = nextVer,
+            modifiedBy = identity.deviceId
+        )
+        if (!opaqueBlobMode) {
+            safeResolve(File(folder.localPath), clean).mkdirs()
+        }
+        store.upsertFile(folder.folderId, rec)
+        return rec
+    }
+
+    /**
+     * Streams plaintext bytes into the vault in a single pass:
+     * computes FastCDC chunks + SHA-256 while writing an encrypted VLS1 opaque blob,
+     * then records metadata in the encrypted catalog DB.
+     */
+    fun importStreamToVault(
+        relPath: String,
+        input: InputStream,
+        mtimeMs: Long = System.currentTimeMillis()
+    ): FileRecord {
+        val folder = primaryVaultFolder() ?: throw IllegalStateException("Vault not initialized")
+        val clean = relPath.trim('/')
+        require(clean.isNotEmpty() && !clean.startsWith("/") && !clean.contains("..") && !clean.contains("\\")) {
+            "Invalid file path: $relPath"
+        }
+        val root = File(folder.localPath)
+        val existing = store.listFiles(folder.folderId).associateBy { it.relPath }
+        val prev = existing[clean]
+
+        if (opaqueBlobMode) {
+            val bDir = blobsDir(root).apply { mkdirs() }
+            val tmpBlob = File(bDir, "$TMP_PREFIX${UUID.randomUUID()}.vls")
+            val chunked = try {
+                val outStream = fileCrypto?.openEncryptingOutputStream(tmpBlob) ?: tmpBlob.outputStream().buffered()
+                outStream.use { out ->
+                    FastCdc.chunkStream(TeeInputStream(input, out))
+                }
+            } catch (t: Throwable) {
+                runCatching { tmpBlob.delete() }
+                throw t
+            }
+            val finalBlob = blobFileForHash(root, chunked.fileHash)
+                ?: throw IllegalStateException("Invalid content hash")
+            if (finalBlob.isFile) {
+                tmpBlob.delete()
+            } else {
+                check(tmpBlob.renameTo(finalBlob)) { "Atomic blob rename failed" }
+            }
+            val nextVer = when {
+                prev != null && !prev.deleted && prev.fileHash == chunked.fileHash -> prev.version
+                prev != null -> incrementVv(prev.version, identity.deviceId)
+                else -> mapOf(identity.deviceId to 1L)
+            }
+            val rec = FileRecord(
+                relPath = clean,
+                size = chunked.totalSize,
+                mtimeMs = mtimeMs,
+                mode = 420,
+                deleted = false,
+                fileHash = chunked.fileHash,
+                chunks = chunked.chunks,
+                version = nextVer,
+                modifiedBy = identity.deviceId
+            )
+            store.upsertFile(folder.folderId, rec)
+            return rec
+        } else {
+            val dst = safeResolve(root, clean)
+            dst.parentFile?.mkdirs()
+            val outStream = fileCrypto?.openEncryptingOutputStream(dst) ?: dst.outputStream().buffered()
+            val chunked = outStream.use { out ->
+                FastCdc.chunkStream(TeeInputStream(input, out))
+            }
+            dst.setLastModified(mtimeMs)
+            val nextVer = when {
+                prev != null && !prev.deleted && prev.fileHash == chunked.fileHash -> prev.version
+                prev != null -> incrementVv(prev.version, identity.deviceId)
+                else -> mapOf(identity.deviceId to 1L)
+            }
+            val rec = FileRecord(
+                relPath = clean,
+                size = chunked.totalSize,
+                mtimeMs = dst.lastModified().takeIf { it > 0L } ?: mtimeMs,
+                mode = 420,
+                deleted = false,
+                fileHash = chunked.fileHash,
+                chunks = chunked.chunks,
+                version = nextVer,
+                modifiedBy = identity.deviceId
+            )
+            store.upsertFile(folder.folderId, rec)
+            return rec
+        }
+    }
+
+    /**
+     * Build a Proton-Drive-style directory listing strictly from the encrypted synced catalog
+     * (never walking OS directories in `opaqueBlobMode`).
      */
     fun browseDrive(currentDir: String, query: String = ""): List<DriveBrowserItem> {
         val folder = primaryVaultFolder() ?: return emptyList()
@@ -97,14 +417,14 @@ class SyncEngine(
                 .filter { it.relPath.startsWith(prefix) && it.relPath.substringAfterLast('/').lowercase().contains(qLower) }
                 .map { f ->
                     val isDir = f.isDirEntry()
-                    val local = safeResolve(root, f.relPath)
+                    val cached = if (isDir) true else (resolveLocalFile(folder, f)?.isFile == true)
                     DriveBrowserItem(
                         name = f.relPath.substringAfterLast('/'),
                         relPath = f.relPath,
                         isDir = isDir,
                         size = if (isDir) 0L else f.size,
                         mtimeMs = f.mtimeMs,
-                        isCached = if (isDir) local.isDirectory else local.isFile,
+                        isCached = cached,
                         isPinned = pinnedFor(f.relPath)
                     )
                 }
@@ -112,6 +432,7 @@ class SyncEngine(
         }
 
         val dirStats = linkedMapOf<String, MutableList<FileRecord>>()
+        val dirMtime = mutableMapOf<String, Long>()
         val directFiles = mutableListOf<DriveBrowserItem>()
 
         for (f in files) {
@@ -121,6 +442,7 @@ class SyncEngine(
                 val childDirName = rest.substringBefore('/')
                 if (childDirName.isNotEmpty()) {
                     dirStats.getOrPut(childDirName) { mutableListOf() }
+                    dirMtime[childDirName] = maxOf(dirMtime[childDirName] ?: 0L, f.mtimeMs)
                 }
                 continue
             }
@@ -129,7 +451,6 @@ class SyncEngine(
                 val childDirName = rest.substring(0, slash)
                 dirStats.getOrPut(childDirName) { mutableListOf() }.add(f)
             } else {
-                val local = safeResolve(root, f.relPath)
                 directFiles.add(
                     DriveBrowserItem(
                         name = rest,
@@ -137,25 +458,28 @@ class SyncEngine(
                         isDir = false,
                         size = f.size,
                         mtimeMs = f.mtimeMs,
-                        isCached = local.isFile,
+                        isCached = resolveLocalFile(folder, f)?.isFile == true,
                         isPinned = pinnedFor(f.relPath)
                     )
                 )
             }
         }
 
-        // Also include empty local folders created by the user
-        val diskDir = if (cleanDir.isEmpty()) root else safeResolve(root, cleanDir)
-        diskDir.listFiles()?.forEach { child ->
-            if (child.isDirectory && child.name != TRASH_DIR && child.name != STAGE_DIR && !child.name.startsWith(TMP_PREFIX)) {
-                dirStats.putIfAbsent(child.name, mutableListOf())
+        // Only inspect raw filesystem dirs when NOT in opaque database-only mode
+        if (!opaqueBlobMode) {
+            val diskDir = if (cleanDir.isEmpty()) root else safeResolve(root, cleanDir)
+            diskDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name != TRASH_DIR && child.name != STAGE_DIR && child.name != BLOBS_DIR && !child.name.startsWith(TMP_PREFIX)) {
+                    dirStats.putIfAbsent(child.name, mutableListOf())
+                }
             }
         }
 
         val dirs = dirStats.map { (name, children) ->
             val rel = if (cleanDir.isEmpty()) name else "$cleanDir/$name"
-            val allCached = children.isNotEmpty() && children.all { safeResolve(root, it.relPath).isFile }
-            val maxMtime = children.maxOfOrNull { it.mtimeMs } ?: safeResolve(root, rel).lastModified()
+            val allCached = children.isNotEmpty() && children.all { resolveLocalFile(folder, it)?.isFile == true }
+            val fallbackMtime = if (opaqueBlobMode) (dirMtime[name] ?: 0L) else safeResolve(root, rel).lastModified()
+            val maxMtime = children.maxOfOrNull { it.mtimeMs } ?: fallbackMtime
             DriveBrowserItem(
                 name = name,
                 relPath = rel,
@@ -175,31 +499,36 @@ class SyncEngine(
         val folder = primaryVaultFolder() ?: return
         val root = File(folder.localPath)
         val clean = relPath.trim('/')
-        val target = safeResolve(root, clean)
-        if (target.isDirectory) {
-            // Mark every cataloged file & directory inside this folder as deleted tombstone
-            store.listFiles(folder.folderId)
-                .filter { !it.deleted && (it.relPath == clean || it.relPath.startsWith("$clean/")) }
-                .forEach { rec ->
-                    if (!rec.isDirEntry()) {
-                        moveToTrash(root, rec.relPath)
-                    }
-                    store.upsertFile(
-                        folder.folderId,
-                        rec.copy(
-                            deleted = true,
-                            size = 0L,
-                            fileHash = "",
-                            chunks = emptyList(),
-                            version = incrementVv(rec.version, identity.deviceId),
-                            modifiedBy = identity.deviceId
-                        )
-                    )
+        val all = store.listFiles(folder.folderId)
+        val matching = all.filter { !it.deleted && (it.relPath == clean || it.relPath.startsWith("$clean/")) }
+        val isDir = matching.any { it.relPath.startsWith("$clean/") || (it.relPath == clean && it.isDirEntry()) } ||
+            (!opaqueBlobMode && safeResolve(root, clean).isDirectory)
+
+        if (isDir) {
+            for (rec in matching) {
+                if (!opaqueBlobMode && !rec.isDirEntry()) {
+                    moveToTrash(root, rec.relPath)
                 }
-            target.deleteRecursively()
+                store.upsertFile(
+                    folder.folderId,
+                    rec.copy(
+                        deleted = true,
+                        size = 0L,
+                        fileHash = "",
+                        chunks = emptyList(),
+                        version = incrementVv(rec.version, identity.deviceId),
+                        modifiedBy = identity.deviceId
+                    )
+                )
+            }
+            if (!opaqueBlobMode) {
+                safeResolve(root, clean).deleteRecursively()
+            }
         } else {
-            moveToTrash(root, clean)
-            val prev = store.listFiles(folder.folderId).firstOrNull { it.relPath == clean }
+            if (!opaqueBlobMode) {
+                moveToTrash(root, clean)
+            }
+            val prev = all.firstOrNull { it.relPath == clean }
             if (prev != null && !prev.deleted) {
                 store.upsertFile(
                     folder.folderId,
@@ -215,6 +544,7 @@ class SyncEngine(
             }
         }
         store.setPinned(clean, false)
+        gcUnreferencedBlobs(folder)
         store.logEvent("delete", "Moved $clean to Trash")
     }
 
@@ -223,10 +553,25 @@ class SyncEngine(
      */
     fun evictLocalCache(relPath: String) {
         val folder = primaryVaultFolder() ?: return
-        val root = File(folder.localPath)
-        val f = safeResolve(root, relPath.trim('/'))
-        if (f.isFile) f.delete()
-        store.setPinned(relPath.trim('/'), false)
+        val clean = relPath.trim('/')
+        store.setPinned(clean, false)
+        val all = store.listFiles(folder.folderId).filter { !it.deleted && !it.isDirEntry() }
+        val rec = all.firstOrNull { it.relPath == clean }
+        if (opaqueBlobMode) {
+            if (rec != null && rec.fileHash.isNotEmpty()) {
+                val pins = store.listPinnedPaths()
+                val pinnedElsewhere = all.any {
+                    it.relPath != clean && it.fileHash == rec.fileHash &&
+                        (it.relPath in pins || pins.any { p -> it.relPath.startsWith("$p/") })
+                }
+                if (!pinnedElsewhere) {
+                    resolveLocalFile(folder, rec)?.let { if (it.isFile) it.delete() }
+                }
+            }
+        } else {
+            val f = safeResolve(File(folder.localPath), clean)
+            if (f.isFile) f.delete()
+        }
     }
 
     /**
@@ -248,20 +593,22 @@ class SyncEngine(
                 }
             }
         }
-        root.walkTopDown()
-            .onEnter { dir ->
-                dir == root || (dir.name != TRASH_DIR && dir.name != STAGE_DIR && !dir.name.startsWith(TMP_PREFIX))
-            }
-            .filter { it != root && it.isDirectory }
-            .forEach { d ->
-                val rel = d.relativeTo(root).path.replace('\\', '/').trim('/')
-                if (rel.isNotEmpty()) dirs.add(rel)
-            }
+        if (!opaqueBlobMode) {
+            root.walkTopDown()
+                .onEnter { dir ->
+                    dir == root || (dir.name != TRASH_DIR && dir.name != STAGE_DIR && dir.name != BLOBS_DIR && !dir.name.startsWith(TMP_PREFIX))
+                }
+                .filter { it != root && it.isDirectory }
+                .forEach { d ->
+                    val rel = d.relativeTo(root).path.replace('\\', '/').trim('/')
+                    if (rel.isNotEmpty()) dirs.add(rel)
+                }
+        }
         return dirs.sorted()
     }
 
     /**
-     * Rename a file or folder in-place (preserves chunks for zero-retransfer dedup across peers).
+     * Rename a file or folder in-place (preserves chunks & opaque blobs for zero-cost dedup across peers).
      */
     fun renameDriveEntry(oldRelPath: String, newName: String): String {
         val cleanOld = oldRelPath.trim('/')
@@ -294,32 +641,36 @@ class SyncEngine(
     private fun relocateDriveEntry(cleanOld: String, cleanNew: String): String {
         val folder = primaryVaultFolder() ?: throw IllegalStateException("Vault not initialized")
         val root = File(folder.localPath)
-        val src = safeResolve(root, cleanOld)
-        val dst = safeResolve(root, cleanNew)
         val existingFiles = store.listFiles(folder.folderId)
         val existingByPath = existingFiles.associateBy { it.relPath }
 
-        val targetExists = dst.exists() || existingByPath[cleanNew]?.let { !it.deleted } == true
+        val targetExists = existingByPath[cleanNew]?.let { !it.deleted } == true ||
+            (!opaqueBlobMode && safeResolve(root, cleanNew).exists())
         require(!targetExists) { "An item named '${cleanNew.substringAfterLast('/')}' already exists there" }
 
         val matching = existingFiles.filter { !it.deleted && (it.relPath == cleanOld || it.relPath.startsWith("$cleanOld/")) }
-        val isDir = src.isDirectory || matching.any { it.relPath == cleanOld && it.isDirEntry() } ||
-            matching.any { it.relPath.startsWith("$cleanOld/") }
+        val isDir = matching.any { it.relPath == cleanOld && it.isDirEntry() } ||
+            matching.any { it.relPath.startsWith("$cleanOld/") } ||
+            (!opaqueBlobMode && safeResolve(root, cleanOld).isDirectory)
 
-        // 1. Move local file or directory on disk if cached/present locally
-        if (src.exists()) {
-            dst.parentFile?.mkdirs()
-            if (!src.renameTo(dst)) {
-                if (src.isDirectory) {
-                    src.copyRecursively(dst, overwrite = true)
-                    src.deleteRecursively()
-                } else {
-                    src.copyTo(dst, overwrite = true)
-                    src.delete()
+        // 1. Move local file or directory on disk ONLY in non-opaque mirror mode (opaque blobs are content-addressed!)
+        if (!opaqueBlobMode) {
+            val src = safeResolve(root, cleanOld)
+            val dst = safeResolve(root, cleanNew)
+            if (src.exists()) {
+                dst.parentFile?.mkdirs()
+                if (!src.renameTo(dst)) {
+                    if (src.isDirectory) {
+                        src.copyRecursively(dst, overwrite = true)
+                        src.deleteRecursively()
+                    } else {
+                        src.copyTo(dst, overwrite = true)
+                        src.delete()
+                    }
                 }
+            } else if (isDir) {
+                dst.mkdirs()
             }
-        } else if (isDir) {
-            dst.mkdirs()
         }
 
         // 2. Update catalog records with new paths + tombstones for old paths (zero-cost chunk dedup on peer!)
@@ -359,13 +710,12 @@ class SyncEngine(
                 }
             }
         } else if (isDir) {
-            // Local empty dir not yet scanned
             store.upsertFile(
                 folder.folderId,
                 FileRecord(
                     relPath = cleanNew,
                     size = 0L,
-                    mtimeMs = dst.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    mtimeMs = System.currentTimeMillis(),
                     mode = DIR_MODE,
                     deleted = false,
                     fileHash = DIR_MARKER_HASH,
@@ -384,10 +734,11 @@ class SyncEngine(
     }
 
     /**
-     * Scans only locally present files in the vault.
-     * Note: Uncached catalog-only entries (remote files not yet downloaded on Android) are NOT treated as deletions!
+     * Scans only locally present files in mirror mode (no-op in opaque database-only mode where
+     * imports/folder creations update the encrypted catalog directly).
      */
     fun scanFolder(folder: FolderConfig, selectiveCatalogOnly: Boolean = false) {
+        if (opaqueBlobMode) return
         val root = File(folder.localPath)
         root.mkdirs()
         val existing = store.listFiles(folder.folderId).associateBy { it.relPath }
@@ -395,13 +746,14 @@ class SyncEngine(
 
         root.walkTopDown()
             .onEnter { dir ->
-                dir == root || (dir.name != TRASH_DIR && dir.name != STAGE_DIR && !dir.name.startsWith(TMP_PREFIX))
+                dir == root || (dir.name != TRASH_DIR && dir.name != STAGE_DIR && dir.name != BLOBS_DIR && !dir.name.startsWith(TMP_PREFIX))
             }
             .filter { it != root && (it.isDirectory || it.isFile) }
             .forEach { entry ->
                 val rel = entry.relativeTo(root).path.replace('\\', '/')
                 if (rel.isEmpty() || rel.startsWith(TMP_PREFIX) || rel.contains("/$TRASH_DIR/") || rel.startsWith("$TRASH_DIR/")
                     || rel.contains("/$STAGE_DIR/") || rel.startsWith("$STAGE_DIR/")
+                    || rel.contains("/$BLOBS_DIR/") || rel.startsWith("$BLOBS_DIR/")
                 ) {
                     return@forEach
                 }
@@ -461,7 +813,6 @@ class SyncEngine(
                 )
             }
 
-        // In full-sync mode, missing files become tombstones; in selective catalog mode, explicit deleteDriveEntry() creates tombstones.
         if (!selectiveCatalogOnly) {
             for ((rel, prev) in existing) {
                 if (!prev.deleted && rel !in seen) {
@@ -521,13 +872,22 @@ class SyncEngine(
         return File(stageDir, "$hash.chk")
     }
 
+    private fun expectedStagedLen(plainLen: Int): Long =
+        if (fileCrypto != null) plainLen.toLong() + 32L else plainLen.toLong()
+
     private fun writeStagedChunk(stageDir: File, hash: String, bytes: ByteArray) {
         stageDir.mkdirs()
         val dst = stageChunkFile(stageDir, hash)
         val tmp = File(stageDir, "$TMP_PREFIX${UUID.randomUUID()}")
-        tmp.writeBytes(bytes)
+        val payload = fileCrypto?.encryptBytes(bytes) ?: bytes
+        tmp.writeBytes(payload)
         if (dst.exists()) dst.delete()
         tmp.renameTo(dst)
+    }
+
+    private fun readStagedChunk(file: File): ByteArray {
+        val raw = file.readBytes()
+        return fileCrypto?.decryptBytes(raw) ?: raw
     }
 
     private fun moveToTrash(root: File, relPath: String) {
@@ -594,10 +954,11 @@ class SyncEngine(
             val localMap = store.listFiles(folder.folderId).associateBy { it.relPath }
             val root = File(folder.localPath)
             val stageDir = File(root, STAGE_DIR)
-            val localChunks = mutableMapOf<String, Pair<String, ChunkMeta>>()
+            val localChunks = mutableMapOf<String, Pair<File, ChunkMeta>>()
             for (f in localMap.values) {
-                if (!f.deleted && safeResolve(root, f.relPath).isFile) {
-                    for (c in f.chunks) localChunks.putIfAbsent(c.hash, Pair(f.relPath, c))
+                val localFile = resolveLocalFile(folder, f)
+                if (!f.deleted && localFile != null && localFile.isFile) {
+                    for (c in f.chunks) localChunks.putIfAbsent(c.hash, Pair(localFile, c))
                 }
             }
 
@@ -607,17 +968,24 @@ class SyncEngine(
             val toPull = mutableListOf<Triple<FileRecord, FileRecord?, Boolean>>()
             val toDelete = mutableListOf<FileRecord>()
 
-            fun shouldDownloadBytes(relPath: String): Boolean {
+            fun isLocalPresent(rec: FileRecord?): Boolean =
+                rec != null && resolveLocalFile(folder, rec)?.isFile == true
+
+            fun shouldDownloadBytes(relPath: String, localRec: FileRecord?): Boolean {
                 if (onlyRelPath != null) return relPath == onlyRelPath || relPath.startsWith("$onlyRelPath/")
                 if (!selectiveCatalogOnly) return true
-                return store.isPathPinned(relPath) || safeResolve(root, relPath).isFile
+                return store.isPathPinned(relPath) || isLocalPresent(localRec)
             }
 
             fun queueChunks(remote: FileRecord) {
+                // In opaque mode, if identical encrypted blob already exists locally, zero transfer needed!
+                if (opaqueBlobMode && blobFileForHash(root, remote.fileHash)?.isFile == true) {
+                    return
+                }
                 for (c in remote.chunks) {
                     if (c.hash in localChunks) continue
                     val staged = stageChunkFile(stageDir, c.hash)
-                    if (staged.isFile && staged.length() == c.len.toLong()) {
+                    if (staged.isFile && staged.length() == expectedStagedLen(c.len)) {
                         resumed++
                         continue
                     }
@@ -631,7 +999,7 @@ class SyncEngine(
             for (remote in remoteEntries) {
                 val local = localMap[remote.relPath]
 
-                // Directories take 0 bytes — always create & track them locally regardless of selectiveCatalogOnly!
+                // Directories take 0 bytes — always track in encrypted catalog regardless of selectiveCatalogOnly!
                 if (remote.isDirEntry() && !remote.deleted) {
                     val shouldApply = when {
                         local == null -> true
@@ -639,19 +1007,19 @@ class SyncEngine(
                         else -> {
                             val merged = mergeVv(local.version, remote.version)
                             if (merged != local.version) store.upsertFile(folder.folderId, local.copy(version = merged))
-                            safeResolve(root, remote.relPath).mkdirs()
+                            if (!opaqueBlobMode) safeResolve(root, remote.relPath).mkdirs()
                             false
                         }
                     }
                     if (shouldApply) {
-                        safeResolve(root, remote.relPath).mkdirs()
+                        if (!opaqueBlobMode) safeResolve(root, remote.relPath).mkdirs()
                         val merged = if (local != null) mergeVv(local.version, remote.version) else remote.version
                         store.upsertFile(folder.folderId, remote.copy(version = merged))
                     }
                     continue
                 }
 
-                val wantBytes = shouldDownloadBytes(remote.relPath)
+                val wantBytes = shouldDownloadBytes(remote.relPath, local)
 
                 if (local == null) {
                     if (remote.deleted) {
@@ -660,14 +1028,12 @@ class SyncEngine(
                         queueChunks(remote)
                         toPull.add(Triple(remote, null, false))
                     } else {
-                        // Catalog-only: record metadata so user can browse immediately without downloading!
                         store.upsertFile(folder.folderId, remote)
                     }
                 } else if (local.deleted == remote.deleted && local.fileHash == remote.fileHash) {
                     val merged = mergeVv(local.version, remote.version)
                     if (merged != local.version) store.upsertFile(folder.folderId, local.copy(version = merged))
-                    // If user pinned or requested this catalog-only file and it isn't cached yet, pull bytes now!
-                    if (!remote.deleted && wantBytes && !safeResolve(root, remote.relPath).isFile) {
+                    if (!remote.deleted && wantBytes && !isLocalPresent(local)) {
                         queueChunks(remote)
                         toPull.add(Triple(remote, local, false))
                     }
@@ -706,7 +1072,7 @@ class SyncEngine(
                 }
             }
 
-            // Stream missing chunks directly to disk staging dir in bounded batches
+            // Stream missing chunks directly to encrypted disk staging dir in bounded batches
             var folderRx = 0L
             for (batch in neededOrder.chunked(BLOCK_BATCH_SIZE)) {
                 sendCtrl(enc, mapOf("type" to "request_blocks", "folder_id" to folder.folderId, "hashes" to batch))
@@ -742,11 +1108,13 @@ class SyncEngine(
             recvCtrl(enc)
 
             for (del in toDelete.sortedByDescending { it.relPath.length }) {
-                val target = safeResolve(root, del.relPath)
-                if (del.isDirEntry() || target.isDirectory) {
-                    target.delete()
-                } else {
-                    moveToTrash(root, del.relPath)
+                if (!opaqueBlobMode) {
+                    val target = safeResolve(root, del.relPath)
+                    if (del.isDirEntry() || target.isDirectory) {
+                        target.delete()
+                    } else {
+                        moveToTrash(root, del.relPath)
+                    }
                 }
                 store.upsertFile(folder.folderId, del)
                 deleted++
@@ -754,17 +1122,19 @@ class SyncEngine(
             }
 
             for ((remote, local, isConflict) in toPull) {
-                val targetRel = if (isConflict && local != null && safeResolve(root, local.relPath).isFile) {
+                val targetRel = if (isConflict && local != null && isLocalPresent(local)) {
                     val remoteWins = remote.mtimeMs > local.mtimeMs ||
                         (remote.mtimeMs == local.mtimeMs && remote.modifiedBy > local.modifiedBy)
                     conflicts++
                     if (remoteWins) {
                         val conflictRel = makeConflictPath(local.relPath, identity.deviceId)
-                        val src = safeResolve(root, local.relPath)
-                        val dst = safeResolve(root, conflictRel)
-                        if (src.exists()) {
-                            dst.parentFile?.mkdirs()
-                            src.copyTo(dst, overwrite = true)
+                        if (!opaqueBlobMode) {
+                            val src = safeResolve(root, local.relPath)
+                            val dst = safeResolve(root, conflictRel)
+                            if (src.exists()) {
+                                dst.parentFile?.mkdirs()
+                                src.copyTo(dst, overwrite = true)
+                            }
                         }
                         store.upsertFile(
                             folder.folderId,
@@ -783,35 +1153,43 @@ class SyncEngine(
                     remote.relPath
                 }
 
-                val dstFile = safeResolve(root, targetRel)
-                dstFile.parentFile?.mkdirs()
-                val tmpFile = File(dstFile.parentFile, "$TMP_PREFIX${UUID.randomUUID()}")
-                val md = MessageDigest.getInstance("SHA-256")
-                val outStream = fileCrypto?.openEncryptingOutputStream(tmpFile) ?: tmpFile.outputStream()
-                outStream.use { out ->
-                    for (c in remote.chunks) {
-                        val staged = stageChunkFile(stageDir, c.hash)
-                        val bytes = if (staged.isFile) {
-                            staged.readBytes()
-                        } else {
-                            val (srcRel, meta) = localChunks[c.hash]
-                                ?: throw IllegalStateException("Missing chunk ${c.hash}")
-                            val srcFile = safeResolve(root, srcRel)
-                            if (fileCrypto != null) fileCrypto.readDecryptedSlice(srcFile, meta.offset, meta.len)
-                            else FastCdc.readChunkSlice(srcFile, meta.offset, meta.len)
+                val dstFile = if (opaqueBlobMode) {
+                    blobsDir(root).mkdirs()
+                    blobFileForHash(root, remote.fileHash)
+                        ?: throw IllegalStateException("Invalid file hash for $targetRel")
+                } else {
+                    safeResolve(root, targetRel)
+                }
+
+                if (!(opaqueBlobMode && dstFile.isFile)) {
+                    dstFile.parentFile?.mkdirs()
+                    val tmpFile = File(dstFile.parentFile, "$TMP_PREFIX${UUID.randomUUID()}")
+                    val md = MessageDigest.getInstance("SHA-256")
+                    val outStream = fileCrypto?.openEncryptingOutputStream(tmpFile) ?: tmpFile.outputStream()
+                    outStream.use { out ->
+                        for (c in remote.chunks) {
+                            val staged = stageChunkFile(stageDir, c.hash)
+                            val bytes = if (staged.isFile) {
+                                readStagedChunk(staged)
+                            } else {
+                                val (srcFile, meta) = localChunks[c.hash]
+                                    ?: throw IllegalStateException("Missing chunk ${c.hash}")
+                                if (fileCrypto != null) fileCrypto.readDecryptedSlice(srcFile, meta.offset, meta.len)
+                                else FastCdc.readChunkSlice(srcFile, meta.offset, meta.len)
+                            }
+                            md.update(bytes)
+                            out.write(bytes)
                         }
-                        md.update(bytes)
-                        out.write(bytes)
                     }
+                    val actualHash = md.digest().joinToString("") { "%02x".format(it) }
+                    if (actualHash != remote.fileHash) {
+                        tmpFile.delete()
+                        throw IllegalStateException("Integrity mismatch for $targetRel")
+                    }
+                    tmpFile.setLastModified(remote.mtimeMs)
+                    if (dstFile.exists()) dstFile.delete()
+                    check(tmpFile.renameTo(dstFile)) { "Atomic rename failed for $targetRel" }
                 }
-                val actualHash = md.digest().joinToString("") { "%02x".format(it) }
-                if (actualHash != remote.fileHash) {
-                    tmpFile.delete()
-                    throw IllegalStateException("Integrity mismatch for $targetRel")
-                }
-                tmpFile.setLastModified(remote.mtimeMs)
-                if (dstFile.exists()) dstFile.delete()
-                check(tmpFile.renameTo(dstFile)) { "Atomic rename failed for $targetRel" }
 
                 val finalVersion = when {
                     isConflict && local != null && targetRel == remote.relPath ->
@@ -825,6 +1203,7 @@ class SyncEngine(
             }
 
             if (stageDir.exists()) stageDir.deleteRecursively()
+            gcUnreferencedBlobs(folder)
         }
 
         sendCtrl(
@@ -853,23 +1232,23 @@ class SyncEngine(
         for (folder in shared) {
             scanFolder(folder, selectiveCatalogOnly)
             val root = File(folder.localPath)
-            // Only offer files whose content we actually hold locally (plus tombstones) so peer never pulls missing catalog-only entries
             val entries = if (folder.syncMode == "receive_only") {
                 emptyList()
             } else {
                 store.listFiles(folder.folderId).filter {
                     it.deleted ||
-                        (it.isDirEntry() && safeResolve(root, it.relPath).isDirectory) ||
-                        safeResolve(root, it.relPath).isFile ||
+                        (it.isDirEntry() && (opaqueBlobMode || safeResolve(root, it.relPath).isDirectory)) ||
+                        (resolveLocalFile(folder, it)?.isFile == true) ||
                         it.modifiedBy == identity.deviceId
                 }
             }
             sendCtrl(enc, mapOf("type" to "folder_index", "folder_id" to folder.folderId, "entries" to entries))
 
-            val chunkIdx = mutableMapOf<String, Pair<String, ChunkMeta>>()
+            val chunkIdx = mutableMapOf<String, Triple<File, String, ChunkMeta>>()
             for (f in entries) {
-                if (!f.deleted) {
-                    for (c in f.chunks) chunkIdx.putIfAbsent(c.hash, Pair(f.relPath, c))
+                val srcFile = resolveLocalFile(folder, f)
+                if (!f.deleted && srcFile != null && srcFile.isFile) {
+                    for (c in f.chunks) chunkIdx.putIfAbsent(c.hash, Triple(srcFile, f.relPath, c))
                 }
             }
 
@@ -889,11 +1268,11 @@ class SyncEngine(
                 for (h in requested) {
                     val loc = chunkIdx[h]
                     if (loc != null) {
-                        val srcFile = safeResolve(root, loc.first)
+                        val (srcFile, relPath, meta) = loc
                         val bytes = if (fileCrypto != null) {
-                            fileCrypto.readDecryptedSlice(srcFile, loc.second.offset, loc.second.len)
+                            fileCrypto.readDecryptedSlice(srcFile, meta.offset, meta.len)
                         } else {
-                            FastCdc.readChunkSlice(srcFile, loc.second.offset, loc.second.len)
+                            FastCdc.readChunkSlice(srcFile, meta.offset, meta.len)
                         }
                         bytesTx += bytes.size
                         enc.writeFrame(FRAME_TYPE_BLOCK, encodeBlockFrame(h, bytes))
@@ -904,7 +1283,7 @@ class SyncEngine(
                                 active = true,
                                 phase = "pushing",
                                 peerName = peerName,
-                                currentFile = loc.first.substringAfterLast('/'),
+                                currentFile = relPath.substringAfterLast('/'),
                                 bytesDone = bytesTx,
                                 bytesTotal = bytesTx,
                                 speedBps = (bytesTx / elapsedSec).toLong()
@@ -928,8 +1307,6 @@ class SyncEngine(
 
     /**
      * Outbound sync over LAN or Wi-Fi Direct.
-     * - `selectiveCatalogOnly = true`: Proton Drive style (syncs full browsable file catalog + pinned offline files + uploads).
-     * - `onlyRelPath != null`: On-demand single file/folder fetch when user taps a file in Files!
      */
     fun syncWithPeer(
         host: String,
@@ -1015,7 +1392,7 @@ class SyncEngine(
     }
 
     /**
-     * Inbound server sync (Android Background Service).
+     * Inbound server sync (Android Foreground / Background Listener).
      */
     fun handleIncomingSession(
         socket: Socket,
