@@ -31,6 +31,8 @@ qt_add_qml_module(valise-desktop
         qml/valise-logo.svg
 )
 
+target_compile_definitions(valise-desktop PRIVATE VALISE_VERSION="${VALISE_VERSION}")
+
 target_link_libraries(valise-desktop PRIVATE
     Qt6::Quick
     Qt6::QuickControls2

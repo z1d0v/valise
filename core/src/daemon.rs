@@ -29,6 +29,8 @@ pub struct DaemonHandle {
     pub discovered: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     pub wifi_direct: WifiDirectManager,
     pub progress: ProgressHandle,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    relay_tx: RwLock<Option<mpsc::UnboundedSender<()>>>,
     pairing_until_ms: AtomicI64,
     discoverable_until_ms: AtomicI64,
     always_discoverable: AtomicBool,
@@ -73,10 +75,46 @@ impl DaemonHandle {
             discovered: Arc::new(RwLock::new(HashMap::new())),
             wifi_direct: WifiDirectManager::new(sync_port),
             progress: new_progress_handle(),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            relay_tx: RwLock::new(None),
             pairing_until_ms: AtomicI64::new(0),
             discoverable_until_ms: AtomicI64::new(0),
             always_discoverable: AtomicBool::new(false),
         }))
+    }
+
+    fn trigger_mesh_relay(&self) {
+        if let Ok(guard) = self.relay_tx.read() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn resolve_peer_addr(
+        &self,
+        peer: &TrustedPeer,
+        discovered_map: &HashMap<String, DiscoveredPeer>,
+    ) -> Option<String> {
+        if let Some(d) = discovered_map.get(&peer.device_id) {
+            return Some(format!("{}:{}", d.ip, d.port));
+        }
+        peer.last_addr.as_deref().and_then(|raw| {
+            let trimmed = raw.trim().trim_start_matches('/');
+            if trimmed.is_empty() || trimmed == "unknown" {
+                return None;
+            }
+            if let Some((ip, port_str)) = trimmed.rsplit_once(':') {
+                let port = port_str.parse::<u16>().unwrap_or(self.sync_port);
+                if ip.is_empty() {
+                    None
+                } else {
+                    Some(format!("{ip}:{port}"))
+                }
+            } else {
+                Some(format!("{trimmed}:{}", self.sync_port))
+            }
+        })
     }
 
     pub fn is_discoverable(&self) -> bool {
@@ -191,8 +229,9 @@ impl DaemonHandle {
     }
 
     pub async fn sync_addr(&self, addr: &str, trust_now: bool) -> Result<SessionSummary> {
+        let _guard = self.sync_lock.lock().await;
         self.rescan_all_folders();
-        sync_with_peer_progress(
+        let res = sync_with_peer_progress(
             addr,
             &self.identity,
             &self.device_name,
@@ -200,7 +239,11 @@ impl DaemonHandle {
             trust_now,
             Some(self.progress.clone()),
         )
-        .await
+        .await?;
+        if res.trusted && (res.files_pulled > 0 || res.files_deleted > 0) {
+            self.trigger_mesh_relay();
+        }
+        Ok(res)
     }
 
     pub async fn approve_pending(&self, device_id: &str) -> Result<Option<TrustedPeer>> {
@@ -214,15 +257,12 @@ impl DaemonHandle {
                 &tp.device_id,
                 &format!("Paired with {}", tp.device_name),
             );
-            let discovered_addr = self
+            let discovered_map = self
                 .discovered
                 .read()
-                .ok()
-                .and_then(|m| m.get(device_id).map(|p| format!("{}:{}", p.ip, p.port)));
-            let fallback_addr = tp.last_addr.as_deref().and_then(|a| {
-                a.split(':').next().map(|ip| format!("{ip}:{}", self.sync_port))
-            });
-            if let Some(addr) = discovered_addr.or(fallback_addr) {
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            if let Some(addr) = self.resolve_peer_addr(tp, &discovered_map) {
                 let _ = self.sync_addr(&addr, false).await;
             }
         }
@@ -230,7 +270,6 @@ impl DaemonHandle {
     }
 
     pub async fn sync_all_reachable(&self) -> usize {
-        self.rescan_all_folders();
         let trusted = self.db.list_trusted_peers().unwrap_or_default();
         let discovered_map = self
             .discovered
@@ -239,12 +278,11 @@ impl DaemonHandle {
             .unwrap_or_default();
 
         let mut synced = 0usize;
-        for peer in trusted {
-            let addr = discovered_map
-                .get(&peer.device_id)
-                .map(|d| format!("{}:{}", d.ip, d.port))
-                .or(peer.last_addr);
-            if let Some(addr) = addr {
+        let mut pulled_any = false;
+        for peer in &trusted {
+            if let Some(addr) = self.resolve_peer_addr(peer, &discovered_map) {
+                let _guard = self.sync_lock.lock().await;
+                self.rescan_all_folders();
                 if let Ok(res) = sync_with_peer_progress(
                     &addr,
                     &self.identity,
@@ -257,9 +295,16 @@ impl DaemonHandle {
                 {
                     if res.trusted {
                         synced += 1;
+                        if res.files_pulled > 0 || res.files_deleted > 0 {
+                            pulled_any = true;
+                        }
                     }
                 }
             }
+        }
+        // In a 3-device mesh, if a later peer delivered new files, run one quick fan-out pass
+        if pulled_any && trusted.len() > 1 {
+            self.trigger_mesh_relay();
         }
         synced
     }
@@ -285,8 +330,10 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
             };
             let d = accept_daemon.clone();
             tokio::spawn(async move {
+                let _guard = d.sync_lock.lock().await;
+                d.rescan_all_folders();
                 let pairing = d.is_pairing_open();
-                if let Err(e) = handle_incoming_session_with_progress(
+                match handle_incoming_session_with_progress(
                     stream,
                     &d.identity,
                     &d.device_name,
@@ -296,7 +343,14 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                 )
                 .await
                 {
-                    tracing::warn!("incoming sync session error: {e}");
+                    Ok(summary) => {
+                        if summary.trusted && (summary.files_pulled > 0 || summary.files_deleted > 0) {
+                            d.trigger_mesh_relay();
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("incoming sync session error: {e}");
+                    }
                 }
             });
         }
@@ -330,6 +384,9 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
 
     // 3. Real-time Linux inotify watcher -> triggers instant rescan & push within ~400ms!
     let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<()>();
+    if let Ok(mut guard) = daemon.relay_tx.write() {
+        *guard = Some(watch_tx.clone());
+    }
     let watch_daemon = daemon.clone();
     spawn_folder_watcher(
         Arc::new(move || {
@@ -357,18 +414,21 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                     true
                 }
             };
-            sync_daemon.rescan_all_folders();
             let trusted = sync_daemon.db.list_trusted_peers().unwrap_or_default();
+            if trusted.is_empty() {
+                continue;
+            }
             let discovered_map = sync_daemon
                 .discovered
                 .read()
                 .map(|m| m.clone())
                 .unwrap_or_default();
             for peer in trusted {
-                if let Some(d) = discovered_map.get(&peer.device_id) {
-                    // Instant local edits push immediately; periodic ticks use tie-breaker
+                if let Some(addr) = sync_daemon.resolve_peer_addr(&peer, &discovered_map) {
+                    // Instant local edits/relays push immediately; periodic ticks use tie-breaker
                     if instant_push || sync_daemon.identity.device_id < peer.device_id {
-                        let addr = format!("{}:{}", d.ip, d.port);
+                        let _guard = sync_daemon.sync_lock.lock().await;
+                        sync_daemon.rescan_all_folders();
                         let _ = sync_with_peer_progress(
                             &addr,
                             &sync_daemon.identity,

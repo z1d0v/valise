@@ -92,6 +92,11 @@ class SyncEngine(
     private val fileCrypto: EncryptedFileStore? = null,
     val opaqueBlobMode: Boolean = false
 ) {
+    companion object {
+        // Serializes concurrent foreground & inbound sessions across a 3-device mesh to prevent partial-sync races
+        private val sessionLock = Any()
+    }
+
     private val gson = Gson()
 
     fun primaryVaultFolder(): FolderConfig? =
@@ -1315,9 +1320,9 @@ class SyncEngine(
         selectiveCatalogOnly: Boolean = false,
         onlyRelPath: String? = null,
         onProgress: (TransferProgress) -> Unit = {}
-    ): SyncResult {
+    ): SyncResult = synchronized(sessionLock) {
         val socket = Socket()
-        socket.connect(InetSocketAddress(host, port), 8000)
+        socket.connect(InetSocketAddress(host, port), 5000)
         socket.soTimeout = 30_000
 
         val (enc, peerInfo) = handshakeClient(socket, identity, deviceName)
@@ -1399,7 +1404,7 @@ class SyncEngine(
         pairingModeOpen: Boolean = false,
         selectiveCatalogOnly: Boolean = false,
         onProgress: (TransferProgress) -> Unit = {}
-    ): SyncResult {
+    ): SyncResult = synchronized(sessionLock) {
         socket.soTimeout = 30_000
         val remoteIp = socket.inetAddress?.hostAddress?.removePrefix("/") ?: "unknown"
         val remoteAddr = if (remoteIp != "unknown") "$remoteIp:${dev.valise.android.crypto.DEFAULT_SYNC_PORT}" else "unknown"

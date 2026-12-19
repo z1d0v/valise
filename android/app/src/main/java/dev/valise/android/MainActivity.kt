@@ -13,6 +13,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,14 +56,13 @@ import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
@@ -98,6 +102,7 @@ import dev.valise.android.sync.FolderConfig
 import dev.valise.android.sync.LocalStorageExporter
 import dev.valise.android.sync.SqliteVaultStore
 import dev.valise.android.sync.SyncEngine
+import dev.valise.android.sync.SyncResult
 import dev.valise.android.sync.TransferProgress
 import dev.valise.android.sync.VaultStoreApi
 import dev.valise.android.ui.BiometricLockScreen
@@ -108,6 +113,7 @@ import dev.valise.android.ui.LightValisePalette
 import dev.valise.android.ui.ThemeMode
 import dev.valise.android.ui.ThumbnailCache
 import dev.valise.android.ui.ValiseColors
+import dev.valise.android.ui.ValiseSettingsSheet
 import dev.valise.android.ui.ValiseTheme
 import dev.valise.android.ui.isImageFileName
 import dev.valise.android.ui.isPdfFileName
@@ -401,8 +407,10 @@ private fun ValiseApp(
     val wfdState by wifiDirect.state.collectAsState()
     val bgServiceRunning by ValiseSyncService.running.collectAsState()
 
-    // 0 = Files, 1 = Sync, 2 = Pairing
+    // 0 = Files, 1 = Pairing (Settings lives in the top-right sheet)
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var appLockEnabled by remember { mutableStateOf(uiPrefs.getBoolean("app_lock_enabled", false)) }
     var currentPath by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -419,6 +427,37 @@ private fun ValiseApp(
     var events by remember { mutableStateOf(store.listEvents()) }
     var syncing by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(TransferProgress()) }
+
+    // Per-peer sync revision tracking for truthful Green / Orange / Muted header status dot
+    var localStateRev by remember { mutableLongStateOf(uiPrefs.getLong("sync_local_rev", 0L)) }
+    var syncStateTick by remember { mutableIntStateOf(0) }
+    var lastConnectedAtMs by remember { mutableLongStateOf(0L) }
+    var lastSyncFailed by remember { mutableStateOf(false) }
+
+    fun getPeerSyncedRev(deviceId: String): Long =
+        uiPrefs.getLong("sync_peer_rev_$deviceId", -1L)
+
+    fun markLocalMutation() {
+        val next = localStateRev + 1L
+        localStateRev = next
+        uiPrefs.edit().putLong("sync_local_rev", next).apply()
+        syncStateTick++
+    }
+
+    fun recordTrustedSession(res: SyncResult) {
+        if (!res.trusted) return
+        val peers = store.listTrustedPeers()
+        var targetRev = localStateRev
+        // If another peer delivered new data in a 3+ device mesh, bump rev so remaining peers show pending until caught up
+        if ((res.filesPulled > 0 || res.filesDeleted > 0) && peers.size > 1) {
+            targetRev = localStateRev + 1L
+            localStateRev = targetRev
+            uiPrefs.edit().putLong("sync_local_rev", targetRev).apply()
+        }
+        uiPrefs.edit().putLong("sync_peer_rev_${res.peerId}", targetRev).apply()
+        lastConnectedAtMs = System.currentTimeMillis()
+        syncStateTick++
+    }
 
     var activeItemSheet by remember { mutableStateOf<DriveBrowserItem?>(null) }
     var viewingImageIndex by remember { mutableStateOf<Int?>(null) }
@@ -459,8 +498,15 @@ private fun ValiseApp(
     // Keep TCP :47747 listener active while Valise is open (coordinated with ValiseSyncService)
     // so already-paired devices can always sync even when Stealth Mode (no mDNS broadcast) is active.
     DisposableEffect(Unit) {
-        InboundSyncServer.setForegroundActive(ctx, true) {
-            scope.launch(Dispatchers.Main) { refreshUi() }
+        InboundSyncServer.setForegroundActive(ctx, true) { res ->
+            scope.launch(Dispatchers.Main) {
+                if (res != null && res.trusted) {
+                    recordTrustedSession(res)
+                    val allNowSynced = store.listTrustedPeers().all { getPeerSyncedRev(it.deviceId) >= localStateRev }
+                    if (allNowSynced) lastSyncFailed = false
+                }
+                refreshUi()
+            }
         }
         onDispose {
             InboundSyncServer.setForegroundActive(ctx, false)
@@ -497,22 +543,129 @@ private fun ValiseApp(
         scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
     }
 
-    // Find the best currently reachable endpoint for a trusted peer (LAN mDNS -> Wi-Fi Direct -> last known)
-    fun findReachableTrustedEndpoint(): Pair<String, Int>? {
-        val trustedIds = store.listTrustedPeers().map { it.deviceId }.toSet()
-        discoveredPeers.firstOrNull { it.deviceId in trustedIds }?.let {
-            return Pair(it.host, it.port)
-        }
-        if (wfdState.connected && wfdState.groupOwnerIp != null) {
-            return Pair(wfdState.groupOwnerIp!!, DEFAULT_SYNC_PORT)
-        }
-        store.listTrustedPeers().firstOrNull { !it.lastAddr.isNullOrBlank() }?.lastAddr?.let { addr ->
-            val host = addr.substringBefore(":").removePrefix("/")
-            if (host.isNotBlank() && host != "unknown") {
-                return Pair(host, DEFAULT_SYNC_PORT)
+    // Collect ALL reachable trusted endpoints (deduplicated: live LAN mDNS -> Wi-Fi Direct -> saved lastAddr)
+    fun collectReachableTrustedEndpoints(): List<Triple<String?, String, Int>> {
+        val peers = store.listTrustedPeers()
+        val trustedIds = peers.map { it.deviceId }.toSet()
+        val seenIds = linkedSetOf<String>()
+        val seenHosts = linkedSetOf<String>()
+        val out = mutableListOf<Triple<String?, String, Int>>()
+
+        for (d in discoveredPeers) {
+            if (d.deviceId in trustedIds && seenIds.add(d.deviceId)) {
+                seenHosts.add("${d.host}:${d.port}")
+                out.add(Triple(d.deviceId, d.host, d.port))
             }
         }
-        return null
+        if (wfdState.connected && !wfdState.groupOwnerIp.isNullOrBlank()) {
+            val h = wfdState.groupOwnerIp!!
+            if (seenHosts.add("$h:$DEFAULT_SYNC_PORT")) {
+                out.add(Triple(null, h, DEFAULT_SYNC_PORT))
+            }
+        }
+        for (tp in peers) {
+            if (tp.deviceId in seenIds) continue
+            val host = tp.lastAddr?.substringBefore(":")?.removePrefix("/")?.trim().orEmpty()
+            if (host.isNotBlank() && host != "unknown" && seenHosts.add("$host:$DEFAULT_SYNC_PORT")) {
+                seenIds.add(tp.deviceId)
+                out.add(Triple(tp.deviceId, host, DEFAULT_SYNC_PORT))
+            }
+        }
+        return out
+    }
+
+    fun syncAllReachable(silent: Boolean = false) {
+        val endpoints = collectReachableTrustedEndpoints()
+        if (endpoints.isEmpty()) {
+            if (!silent) showToast("No paired device reachable on Wi-Fi")
+            return
+        }
+        if (syncing) return
+        syncing = true
+        scope.launch {
+            var totalPulled = 0
+            var totalPushed = 0
+            var syncedDevices = 0
+            var failedDevices = 0
+            var lastPeerName = ""
+            var fanOutNeeded = false
+            val reachedEndpoints = mutableListOf<Triple<String?, String, Int>>()
+
+            for (ep in endpoints) {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        syncEngine.syncWithPeer(
+                            host = ep.second,
+                            port = ep.third,
+                            trustPeerNow = false,
+                            selectiveCatalogOnly = true
+                        ) { p -> progress = p }
+                    }
+                }
+                res.onSuccess { r ->
+                    if (r.trusted) {
+                        syncedDevices++
+                        lastPeerName = r.peerName
+                        totalPulled += r.filesPulled
+                        totalPushed += r.filesPushed
+                        if ((r.filesPulled > 0 || r.filesDeleted > 0) && reachedEndpoints.isNotEmpty()) {
+                            fanOutNeeded = true
+                        }
+                        reachedEndpoints.add(Triple(r.peerId, ep.second, ep.third))
+                        recordTrustedSession(r)
+                    }
+                }.onFailure {
+                    failedDevices++
+                }
+            }
+
+            // 3-device mesh convergence: if a later peer delivered new files, propagate back to earlier reachable peers in one pull
+            if (fanOutNeeded && reachedEndpoints.size > 1) {
+                for (ep in reachedEndpoints.dropLast(1)) {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            syncEngine.syncWithPeer(
+                                host = ep.second,
+                                port = ep.third,
+                                trustPeerNow = false,
+                                selectiveCatalogOnly = true
+                            ) { p -> progress = p }
+                        }
+                    }
+                    res.onSuccess { r ->
+                        if (r.trusted) {
+                            totalPushed += r.filesPushed
+                            uiPrefs.edit().putLong("sync_peer_rev_${r.peerId}", localStateRev).apply()
+                            lastConnectedAtMs = System.currentTimeMillis()
+                            syncStateTick++
+                        }
+                    }
+                }
+            }
+
+            progress = TransferProgress()
+            syncing = false
+            val allCaughtUp = store.listTrustedPeers().let { list ->
+                list.isNotEmpty() && list.all { getPeerSyncedRev(it.deviceId) >= localStateRev }
+            }
+            lastSyncFailed = failedDevices > 0 || !allCaughtUp
+            refreshUi()
+
+            if (!silent) {
+                when {
+                    syncedDevices == 0 -> showToast("Couldn't reach paired devices on Wi-Fi")
+                    failedDevices > 0 -> showToast("Synced $syncedDevices/${endpoints.size} devices ($failedDevices offline)")
+                    totalPulled > 0 || totalPushed > 0 -> {
+                        val target = if (syncedDevices == 1) lastPeerName else "$syncedDevices devices"
+                        showToast("Synced with $target ($totalPulled received, $totalPushed sent)")
+                    }
+                    else -> {
+                        val target = if (syncedDevices == 1) lastPeerName else "all $syncedDevices devices"
+                        showToast("Up to date with $target")
+                    }
+                }
+            }
+        }
     }
 
     fun runCatalogSync(host: String, port: Int, trustNow: Boolean = false, silent: Boolean = false) {
@@ -531,39 +684,56 @@ private fun ValiseApp(
             }
             progress = TransferProgress()
             syncing = false
+            var shouldFanOut = false
+            res.onSuccess { r ->
+                if (r.trusted) {
+                    recordTrustedSession(r)
+                    val allNowSynced = store.listTrustedPeers().all { getPeerSyncedRev(it.deviceId) >= localStateRev }
+                    lastSyncFailed = !allNowSynced
+                    if ((r.filesPulled > 0 || r.filesDeleted > 0) && store.listTrustedPeers().size > 1) {
+                        shouldFanOut = true
+                    }
+                }
+            }.onFailure {
+                lastSyncFailed = true
+            }
             refreshUi()
             res.onSuccess { r ->
                 if (!r.trusted) {
                     showToast("Confirm code ${r.sasCode} on ${r.peerName}")
                 } else if (!silent) {
+                    val verb = if (trustNow) "Paired & synced" else "Synced"
                     val summary = when {
                         r.filesPulled > 0 || r.filesPushed > 0 ->
-                            "Synced with ${r.peerName} (${r.filesPulled} received, ${r.filesPushed} sent)"
-                        else -> "Up to date with ${r.peerName}"
+                            "$verb with ${r.peerName} (${r.filesPulled} received, ${r.filesPushed} sent)"
+                        else -> if (trustNow) "Paired & up to date with ${r.peerName}" else "Up to date with ${r.peerName}"
                     }
                     showToast(summary)
                 }
             }.onFailure { err ->
                 if (!silent) showToast("Couldn't reach device: ${err.message}")
             }
+            if (shouldFanOut) {
+                syncAllReachable(silent = true)
+            }
         }
     }
 
-    fun syncAnyReachable(silent: Boolean = false) {
-        val ep = findReachableTrustedEndpoint()
-        if (ep != null) {
-            runCatalogSync(ep.first, ep.second, trustNow = false, silent = silent)
-        } else if (!silent) {
-            showToast("No paired device reachable on Wi-Fi")
+    // Automatically sync on launch when paired so status dot turns green immediately on home Wi-Fi
+    LaunchedEffect(Unit) {
+        if (store.listTrustedPeers().isNotEmpty()) {
+            syncAllReachable(silent = true)
         }
     }
 
-    // Automatically refresh catalog when a trusted peer appears on LAN!
+    // Automatically refresh catalog when any trusted peer appears on LAN and hasn't caught up yet
     LaunchedEffect(discoveredPeers) {
         val trustedIds = store.listTrustedPeers().map { it.deviceId }.toSet()
-        val match = discoveredPeers.firstOrNull { it.deviceId in trustedIds }
-        if (match != null && !syncing) {
-            runCatalogSync(match.host, match.port, trustNow = false, silent = true)
+        val needsSync = discoveredPeers.any { peer ->
+            peer.deviceId in trustedIds && getPeerSyncedRev(peer.deviceId) < localStateRev
+        }
+        if (needsSync && !syncing) {
+            syncAllReachable(silent = true)
         }
     }
 
@@ -573,35 +743,45 @@ private fun ValiseApp(
             action(localFile)
             return
         }
-        val ep = findReachableTrustedEndpoint()
-        if (ep == null) {
+        val endpoints = collectReachableTrustedEndpoints()
+        if (endpoints.isEmpty()) {
             showToast("Connect to home Wi-Fi or Direct Connect to download ${item.name}")
             return
         }
         if (syncing) return
         syncing = true
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    syncEngine.syncWithPeer(
-                        host = ep.first,
-                        port = ep.second,
-                        trustPeerNow = false,
-                        selectiveCatalogOnly = true,
-                        onlyRelPath = item.relPath
-                    ) { p -> progress = p }
+            var lastErr: String? = null
+            var downloaded: File? = null
+            for (ep in endpoints) {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        syncEngine.syncWithPeer(
+                            host = ep.second,
+                            port = ep.third,
+                            trustPeerNow = false,
+                            selectiveCatalogOnly = true,
+                            onlyRelPath = item.relPath
+                        ) { p -> progress = p }
+                    }
                 }
+                res.onSuccess { r ->
+                    if (r.trusted) lastConnectedAtMs = System.currentTimeMillis()
+                    val candidate = syncEngine.resolveCachedFile(item.relPath)
+                    if (candidate != null && candidate.isFile) {
+                        downloaded = candidate
+                    }
+                }.onFailure { err ->
+                    lastErr = err.message
+                }
+                if (downloaded != null) break
             }
             progress = TransferProgress()
             syncing = false
             refreshUi()
-            res.onSuccess {
-                val downloaded = syncEngine.resolveCachedFile(item.relPath)
-                if (downloaded != null && downloaded.isFile) action(downloaded)
-                else showToast("File unavailable on peer")
-            }.onFailure { err ->
-                showToast("Download failed: ${err.message}")
-            }
+            val ready = downloaded
+            if (ready != null) action(ready)
+            else showToast(if (lastErr != null) "Download failed: $lastErr" else "File unavailable on reachable devices")
         }
     }
 
@@ -624,8 +804,9 @@ private fun ValiseApp(
             }
             refreshUi()
             if (count > 0) {
+                markLocalMutation()
                 showToast("Added $count ${if (count == 1) "file" else "files"}")
-                syncAnyReachable(silent = true)
+                syncAllReachable(silent = true)
             }
         }
     }
@@ -644,13 +825,14 @@ private fun ValiseApp(
             }
             refreshUi()
             res.onSuccess { (name, count) ->
+                markLocalMutation()
                 val summary = if (count > 0) {
                     "Added folder $name ($count ${if (count == 1) "file" else "files"})"
                 } else {
                     "Added folder $name"
                 }
                 showToast(summary)
-                syncAnyReachable(silent = true)
+                syncAllReachable(silent = true)
             }.onFailure { err ->
                 showToast("Couldn't add folder: ${err.message}")
             }
@@ -816,7 +998,7 @@ private fun ValiseApp(
                                 selectedPaths = emptySet()
                                 refreshUi()
                                 showToast("Pinned ${selectedItems.size} for offline access")
-                                syncAnyReachable(silent = true)
+                                syncAllReachable(silent = true)
                             }) {
                                 Icon(Icons.Default.OfflinePin, contentDescription = "Available offline", tint = OkGreen)
                             }
@@ -889,6 +1071,36 @@ private fun ValiseApp(
                                     Icon(Icons.Default.Close, contentDescription = "Close search", tint = TextSub)
                                 }
                             } else {
+                                // Live 3-state connection & sync health dot (Green / Orange / Muted)
+                                val syncedPeersCount = remember(trustedPeers, localStateRev, syncStateTick) {
+                                    trustedPeers.count { getPeerSyncedRev(it.deviceId) >= localStateRev }
+                                }
+                                val allPeersCaughtUp = trustedPeers.isNotEmpty() && syncedPeersCount == trustedPeers.size
+                                val trustedIdSet = remember(trustedPeers) { trustedPeers.map { it.deviceId }.toSet() }
+                                val anyPeerLive = discoveredPeers.any { it.deviceId in trustedIdSet } ||
+                                    (wfdState.connected && !wfdState.groupOwnerIp.isNullOrBlank())
+                                val recentlySynced = lastConnectedAtMs > 0L &&
+                                    (System.currentTimeMillis() - lastConnectedAtMs) < 15 * 60_000L
+                                val dotIsOrange = syncing || (trustedPeers.isNotEmpty() && (!allPeersCaughtUp || lastSyncFailed))
+                                val dotIsGreen = !dotIsOrange && trustedPeers.isNotEmpty() && allPeersCaughtUp && (anyPeerLive || recentlySynced)
+                                val dotColor = when {
+                                    dotIsOrange -> ValiseColors.Amber
+                                    dotIsGreen -> OkGreen
+                                    else -> TextSub.copy(alpha = 0.45f)
+                                }
+                                val pulseAlpha = if (syncing) {
+                                    val inf = rememberInfiniteTransition(label = "SyncDotPulse")
+                                    inf.animateFloat(
+                                        initialValue = 0.35f,
+                                        targetValue = 1.0f,
+                                        animationSpec = infiniteRepeatable(
+                                            animation = tween(700),
+                                            repeatMode = RepeatMode.Reverse
+                                        ),
+                                        label = "SyncDotAlpha"
+                                    ).value
+                                } else 1f
+
                                 if (currentPath.isEmpty()) {
                                     Image(
                                         painter = painterResource(id = R.drawable.ic_valise_mark),
@@ -898,15 +1110,51 @@ private fun ValiseApp(
                                     Spacer(Modifier.width(10.dp))
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (currentPath.isEmpty()) "Files" else currentPath.substringAfterLast('/'),
-                                        fontSize = 25.sp,
-                                        letterSpacing = (-0.5).sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = TextMain,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = if (currentPath.isEmpty()) "Files" else currentPath.substringAfterLast('/'),
+                                            fontSize = 25.sp,
+                                            letterSpacing = (-0.5).sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = TextMain,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (currentPath.isEmpty()) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .clickable {
+                                                        when {
+                                                            syncing -> showToast("Syncing with your devices…")
+                                                            dotIsOrange && collectReachableTrustedEndpoints().isNotEmpty() ->
+                                                                syncAllReachable(silent = false)
+                                                            dotIsOrange ->
+                                                                showToast("Pending sync ($syncedPeersCount/${trustedPeers.size} devices up to date)")
+                                                            dotIsGreen ->
+                                                                showToast("Connected & in sync (${trustedPeers.size} ${if (trustedPeers.size == 1) "device" else "devices"})")
+                                                            trustedPeers.isEmpty() ->
+                                                                showToast("No paired devices yet — open Pairing to connect")
+                                                            else ->
+                                                                showToast("Offline · All devices up to date")
+                                                        }
+                                                    }
+                                                    .padding(6.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(9.dp)
+                                                        .alpha(pulseAlpha)
+                                                        .clip(CircleShape)
+                                                        .background(dotColor)
+                                                )
+                                            }
+                                        }
+                                    }
                                     if (currentPath.isNotEmpty()) {
                                         Text(
                                             "Files / ${currentPath.replace("/", " / ")}",
@@ -934,6 +1182,14 @@ private fun ValiseApp(
                                 }
                                 IconButton(onClick = { searchOpen = true }) {
                                     Icon(Icons.Default.Search, contentDescription = "Search", tint = TextSub)
+                                }
+                                IconButton(onClick = { showSettingsSheet = true }) {
+                                    Icon(
+                                        Icons.Rounded.Settings,
+                                        contentDescription = "Settings",
+                                        tint = TextSub,
+                                        modifier = Modifier.size(21.dp)
+                                    )
                                 }
                             }
                         }
@@ -1036,7 +1292,7 @@ private fun ValiseApp(
                     PullToRefreshBox(
                         state = pullState,
                         isRefreshing = syncing,
-                        onRefresh = { syncAnyReachable(silent = false) },
+                        onRefresh = { syncAllReachable(silent = false) },
                         indicator = {
                             PullToRefreshDefaults.Indicator(
                                 state = pullState,
@@ -1089,7 +1345,7 @@ private fun ValiseApp(
                                             )
                                             if (trustedPeers.isEmpty() && !offlineOnly) {
                                                 Spacer(Modifier.height(6.dp))
-                                                Button(onClick = { selectedTab = 2 }) { Text("Go to Pairing") }
+                                                Button(onClick = { selectedTab = 1 }) { Text("Go to Pairing") }
                                             }
                                         }
                                     }
@@ -1362,228 +1618,42 @@ private fun ValiseApp(
                 }
 
                 // =============================================================
-                // TAB 1: SYNC (CLEAN STATUS + CACHE SUMMARY + BACKGROUND SYNC)
+                // TAB 1: PAIRING (CONSOLIDATED HOME WI-FI + DIRECT CONNECT)
                 // =============================================================
                 1 -> {
-                    val allCatalog = store.listFiles(DEFAULT_VAULT_ID).filter { !it.deleted && !it.isDirEntry() }
-                    val (cachedCount, cachedBytes) = syncEngine.cachedStorageSummary()
-                    val pinnedCount = store.listPinnedPaths().size
-
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-                        contentPadding = PaddingValues(vertical = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        item {
-                            Text("Sync", fontSize = 25.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.SemiBold, color = TextMain)
-                        }
-                        item {
-                            CleanCard {
-                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(10.dp)
-                                                .clip(CircleShape)
-                                                .background(if (syncing) Accent else if (trustedPeers.isNotEmpty()) OkGreen else TextSub)
-                                        )
-                                        Text(
-                                            when {
-                                                syncing -> "Syncing your files..."
-                                                trustedPeers.isEmpty() -> "No paired device yet"
-                                                findReachableTrustedEndpoint() != null -> "Connected & ready"
-                                                else -> "Offline — $pinnedCount pinned offline"
-                                            },
-                                            fontSize = 16.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = TextMain
-                                        )
-                                    }
-                                    Button(
-                                        enabled = !syncing,
-                                        onClick = { syncAnyReachable(silent = false) },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Text("Sync Now")
-                                    }
-                                }
-                            }
-                        }
-                        item {
-                            CleanCard {
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("Storage & Cache", fontWeight = FontWeight.SemiBold, color = TextMain, fontSize = 14.sp)
-                                    Text(
-                                        "${allCatalog.size} files in your Drive  •  $cachedCount cached on phone (${fmtBytes(cachedBytes)})",
-                                        fontSize = 13.sp,
-                                        color = TextSub
-                                    )
-                                    if (cachedCount > 0) {
-                                        TextButton(
-                                            onClick = {
-                                                val freed = syncEngine.clearUnpinnedCache()
-                                                refreshUi()
-                                                showToast("Cleared $freed unpinned cached file(s)")
-                                            },
-                                            contentPadding = PaddingValues(0.dp)
-                                        ) {
-                                            Text("Clear unpinned cache", color = Accent, fontSize = 13.sp)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        item {
-                            CleanCard {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text(
-                                        "Appearance",
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = Accent,
-                                        fontSize = 13.sp
-                                    )
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(ValiseColors.Bg)
-                                            .border(1.dp, Hairline, RoundedCornerShape(14.dp))
-                                            .padding(4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        ThemeMode.entries.forEach { mode ->
-                                            val active = themeMode == mode
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(if (active) Accent else Color.Transparent)
-                                                    .clickable { onThemeModeChange(mode) }
-                                                    .padding(vertical = 9.dp),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = mode.label,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                                    color = if (active) ValiseColors.OnGold else TextSub
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        item {
-                            val prefs = remember { ctx.getSharedPreferences("valise_prefs", android.content.Context.MODE_PRIVATE) }
-                            var appLockEnabled by remember { mutableStateOf(prefs.getBoolean("app_lock_enabled", false)) }
-                            CleanCard {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text("Biometric App Lock", fontWeight = FontWeight.SemiBold, color = TextMain, fontSize = 14.sp)
-                                            Text(
-                                                "Require fingerprint, face, or PIN when opening Valise",
-                                                fontSize = 12.sp,
-                                                color = TextSub
-                                            )
-                                        }
-                                        Switch(
-                                            checked = appLockEnabled,
-                                            onCheckedChange = { wantLock ->
-                                                if (wantLock) {
-                                                    triggerBiometricUnlock(
-                                                        context = ctx,
-                                                        onSuccess = {
-                                                            appLockEnabled = true
-                                                            prefs.edit().putBoolean("app_lock_enabled", true).apply()
-                                                            showToast("App Lock enabled")
-                                                        },
-                                                        onFailure = { msg -> showToast(msg) }
-                                                    )
-                                                } else {
-                                                    appLockEnabled = false
-                                                    prefs.edit().putBoolean("app_lock_enabled", false).apply()
-                                                    showToast("App Lock disabled")
-                                                }
-                                            }
-                                        )
-                                    }
-                                    HorizontalDivider(color = Hairline, thickness = 0.6.dp)
-                                    Text(
-                                        "Security: Noise v2 sync • " +
-                                            (if (identity.hardwareBacked) "Hardware Keystore ID" else "P-256 ID") +
-                                            " • " +
-                                            (if (fileCrypto.hardwareBacked) "Encrypted catalog DB & opaque blobs" else "AES-256-GCM catalog & blobs"),
-                                        fontSize = 11.5.sp,
-                                        color = Accent
-                                    )
-                                }
-                            }
-                        }
-                        item {
-                            CleanCard {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text("Background Sync", fontWeight = FontWeight.SemiBold, color = TextMain, fontSize = 14.sp)
-                                        Text(
-                                            "Stay reachable on home Wi-Fi even when screen is off",
-                                            fontSize = 12.sp,
-                                            color = TextSub
-                                        )
-                                    }
-                                    Switch(
-                                        checked = bgServiceRunning,
-                                        onCheckedChange = { enable ->
-                                            val intent = Intent(ctx, ValiseSyncService::class.java)
-                                            if (enable) ContextCompat.startForegroundService(ctx, intent)
-                                            else ctx.stopService(intent)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                        if (events.isNotEmpty()) {
-                            item {
-                                CleanCard {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("Recent Activity", fontWeight = FontWeight.SemiBold, color = TextMain, fontSize = 14.sp)
-                                        events.take(8).forEach { ev ->
-                                            Text(ev.message, fontSize = 12.5.sp, color = TextSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // =============================================================
-                // TAB 2: PAIRING (CONSOLIDATED HOME WI-FI + DIRECT CONNECT)
-                // =============================================================
-                2 -> {
                     var manualIp by remember { mutableStateOf("") }
                     val trustedIds = trustedPeers.map { it.deviceId }.toSet()
 
                     LazyColumn(
                         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-                        contentPadding = PaddingValues(vertical = 16.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         item {
-                            Text("Pairing", fontSize = 25.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.SemiBold, color = TextMain)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Pairing",
+                                    fontSize = 25.sp,
+                                    letterSpacing = (-0.5).sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextMain,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = { showSettingsSheet = true }) {
+                                    Icon(
+                                        Icons.Rounded.Settings,
+                                        contentDescription = "Settings",
+                                        tint = TextSub,
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
+                            }
                         }
 
-                        // Incoming 1-tap approval requests (urgent top banner)
+                        // Incoming 1-tap approval requests (urgent top banner — syncs immediately on Allow!)
                         items(pendingPairs) { p ->
                             CleanCard(borderColor = Accent) {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1594,7 +1664,17 @@ private fun ValiseApp(
                                             store.approvePendingPair(p.deviceId)
                                             discoverable = false
                                             refreshUi()
-                                            syncAnyReachable(silent = false)
+                                            val live = discoveredPeers.firstOrNull { it.deviceId == p.deviceId }
+                                            if (live != null) {
+                                                runCatalogSync(live.host, live.port, trustNow = false, silent = false)
+                                            } else {
+                                                val host = p.remoteAddr.substringBefore(":").removePrefix("/").trim()
+                                                if (host.isNotBlank() && host != "unknown") {
+                                                    runCatalogSync(host, DEFAULT_SYNC_PORT, trustNow = false, silent = false)
+                                                } else {
+                                                    syncAllReachable(silent = false)
+                                                }
+                                            }
                                         }) { Text("Allow") }
                                         OutlinedButton(onClick = {
                                             store.rejectPendingPair(p.deviceId)
@@ -1723,7 +1803,7 @@ private fun ValiseApp(
                                                             if (!host.isNullOrBlank() && host != "unknown") {
                                                                 runCatalogSync(host, DEFAULT_SYNC_PORT, trustNow = false)
                                                             } else {
-                                                                syncAnyReachable(silent = false)
+                                                                syncAllReachable(silent = false)
                                                             }
                                                         }
                                                     },
@@ -2053,8 +2133,7 @@ private fun ValiseApp(
                             activeItemSheet = null
                             refreshUi()
                             if (checked) {
-                                val ep = findReachableTrustedEndpoint()
-                                if (ep != null) runCatalogSync(ep.first, ep.second, silent = false)
+                                if (collectReachableTrustedEndpoints().isNotEmpty()) syncAllReachable(silent = false)
                                 else showToast("Will download when connected to Wi-Fi")
                             }
                         }
@@ -2215,8 +2294,9 @@ private fun ValiseApp(
                             withContext(Dispatchers.IO) {
                                 runCatching { syncEngine.createFolder(rel) }
                             }
+                            markLocalMutation()
                             refreshUi()
-                            syncAnyReachable(silent = true)
+                            syncAllReachable(silent = true)
                         }
                     }
                     showNewFolderDialog = false
@@ -2274,8 +2354,9 @@ private fun ValiseApp(
                             withContext(Dispatchers.IO) {
                                 itemsToDelete.forEach { syncEngine.deleteDriveEntry(it.relPath) }
                             }
+                            markLocalMutation()
                             refreshUi()
-                            syncAnyReachable(silent = true)
+                            syncAllReachable(silent = true)
                             showToast(
                                 if (single) "Deleted ${itemsToDelete[0].name}"
                                 else "Deleted ${itemsToDelete.size} items"
@@ -2317,8 +2398,9 @@ private fun ValiseApp(
                             }
                             refreshUi()
                             res.onSuccess {
+                                markLocalMutation()
                                 showToast("Renamed to $clean")
-                                syncAnyReachable(silent = true)
+                                syncAllReachable(silent = true)
                             }.onFailure { err ->
                                 showToast(err.message ?: "Rename failed")
                             }
@@ -2382,9 +2464,10 @@ private fun ValiseApp(
                                     }
                                     refreshUi()
                                     if (moved.first > 0) {
+                                        markLocalMutation()
                                         val destLabel = if (dest.isEmpty()) "My Files" else dest.substringAfterLast('/')
                                         showToast("Moved ${moved.first} ${if (moved.first == 1) "item" else "items"} to $destLabel")
-                                        syncAnyReachable(silent = true)
+                                        syncAllReachable(silent = true)
                                     } else if (moved.second != null) {
                                         showToast(moved.second!!)
                                     }
@@ -2507,8 +2590,9 @@ private fun ValiseApp(
                                 currentPath = dest
                                 refreshUi()
                                 if (savedCount > 0) {
+                                    markLocalMutation()
                                     showToast("Saved $savedCount ${if (savedCount == 1) "item" else "items"} to Valise")
-                                    syncAnyReachable(silent = true)
+                                    syncAllReachable(silent = true)
                                 } else {
                                     showToast("Couldn't import shared content")
                                 }
@@ -2520,6 +2604,60 @@ private fun ValiseApp(
                 }
             }
         }
+    }
+
+    // === SETTINGS MODAL SHEET (Appearance, Storage & Cache, Security, Activity, About) ===
+    if (showSettingsSheet) {
+        val totalCatalogFiles = remember(driveItems, events, showSettingsSheet) {
+            store.listFiles(DEFAULT_VAULT_ID).count { !it.deleted && !it.isDirEntry() }
+        }
+        val (cachedCount, cachedBytes) = remember(driveItems, events, showSettingsSheet) {
+            syncEngine.cachedStorageSummary()
+        }
+        val pinnedCount = remember(driveItems, events, showSettingsSheet) {
+            store.listPinnedPaths().size
+        }
+        ValiseSettingsSheet(
+            totalCatalogFiles = totalCatalogFiles,
+            cachedCount = cachedCount,
+            cachedBytesLabel = fmtBytes(cachedBytes),
+            pinnedCount = pinnedCount,
+            themeMode = themeMode,
+            onThemeModeChange = onThemeModeChange,
+            appLockEnabled = appLockEnabled,
+            onToggleAppLock = { wantLock ->
+                if (wantLock) {
+                    triggerBiometricUnlock(
+                        context = ctx,
+                        onSuccess = {
+                            appLockEnabled = true
+                            uiPrefs.edit().putBoolean("app_lock_enabled", true).apply()
+                            showToast("App Lock enabled")
+                        },
+                        onFailure = { msg -> showToast(msg) }
+                    )
+                } else {
+                    appLockEnabled = false
+                    uiPrefs.edit().putBoolean("app_lock_enabled", false).apply()
+                    showToast("App Lock disabled")
+                }
+            },
+            bgServiceRunning = bgServiceRunning,
+            onToggleBgService = { enable ->
+                val intent = Intent(ctx, ValiseSyncService::class.java)
+                if (enable) ContextCompat.startForegroundService(ctx, intent)
+                else ctx.stopService(intent)
+            },
+            hardwareIdentity = identity.hardwareBacked,
+            hardwareStorage = fileCrypto.hardwareBacked,
+            events = events,
+            onClearUnpinnedCache = {
+                val freed = syncEngine.clearUnpinnedCache()
+                refreshUi()
+                showToast("Cleared $freed unpinned cached ${if (freed == 1) "file" else "files"}")
+            },
+            onDismiss = { showSettingsSheet = false }
+        )
     }
 }
 
@@ -2557,8 +2695,7 @@ private fun ValiseBottomDock(
     val haptic = LocalHapticFeedback.current
     val items = listOf(
         Triple(0, Icons.Rounded.Folder, "Files"),
-        Triple(1, Icons.Rounded.Sync, "Sync"),
-        Triple(2, Icons.Rounded.Link, "Pairing"),
+        Triple(1, Icons.Rounded.Link, "Pairing"),
     )
 
     Column(
@@ -2571,7 +2708,7 @@ private fun ValiseBottomDock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 24.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceEvenly
         ) {
             items.forEach { (idx, icon, desc) ->
@@ -2595,7 +2732,7 @@ private fun ValiseBottomDock(
                             tint = if (selected) ValiseColors.Gold else ValiseColors.Muted,
                             modifier = Modifier.size(28.dp)
                         )
-                        if (idx == 2 && hasPendingPairs) {
+                        if (idx == 1 && hasPendingPairs) {
                             Box(
                                 modifier = Modifier
                                     .offset(x = 3.dp, y = (-2).dp)

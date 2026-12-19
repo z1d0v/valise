@@ -30,7 +30,7 @@ android {
         applicationId = "dev.valise.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
+        versionCode = 5
         versionName = valiseVersion
     }
 

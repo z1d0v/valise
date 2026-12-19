@@ -7,6 +7,7 @@ import dev.valise.android.crypto.DeviceIdentity
 import dev.valise.android.crypto.EncryptedFileStore
 import dev.valise.android.sync.SqliteVaultStore
 import dev.valise.android.sync.SyncEngine
+import dev.valise.android.sync.SyncResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,12 +34,12 @@ object InboundSyncServer {
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     @Volatile
-    private var onSessionUpdate: (() -> Unit)? = null
+    private var onSessionUpdate: ((SyncResult?) -> Unit)? = null
 
     fun setForegroundActive(
         context: Context,
         active: Boolean,
-        onUpdate: (() -> Unit)? = null
+        onUpdate: ((SyncResult?) -> Unit)? = null
     ) {
         synchronized(lock) {
             foregroundActive = active
@@ -86,14 +87,14 @@ object InboundSyncServer {
                 while (isActive && !ss.isClosed) {
                     val client = ss.accept()
                     launch {
-                        runCatching {
+                        val res = runCatching {
                             engine.handleIncomingSession(
                                 client,
                                 pairingModeOpen = false,
                                 selectiveCatalogOnly = true
                             )
-                        }
-                        onSessionUpdate?.invoke()
+                        }.getOrNull()
+                        onSessionUpdate?.invoke(res)
                     }
                 }
             } catch (_: Exception) {

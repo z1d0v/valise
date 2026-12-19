@@ -1009,9 +1009,13 @@ pub async fn sync_with_peer_progress(
     trust_peer_now: bool,
     progress: Option<ProgressHandle>,
 ) -> Result<SessionSummary> {
-    let stream = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("failed connecting to peer at {addr}"))?;
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        TcpStream::connect(addr),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out connecting to peer at {addr}"))?
+    .with_context(|| format!("failed connecting to peer at {addr}"))?;
     let (mut enc, peer_info) = handshake_client(stream, identity, device_name).await?;
 
     let mut summary = SessionSummary {

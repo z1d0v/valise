@@ -1046,6 +1046,110 @@ ApplicationWindow {
                         }
                     }
 
+                    // About Studio Card
+                    CleanCard {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
+                        Layout.preferredHeight: aboutCol.implicitHeight + 36
+                        implicitHeight: aboutCol.implicitHeight + 36
+                        ColumnLayout {
+                            id: aboutCol
+                            anchors.fill: parent
+                            anchors.margins: 18
+                            spacing: 12
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+                                Rectangle {
+                                    width: 44; height: 44; radius: 11
+                                    color: Theme.background
+                                    border.width: 1
+                                    border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.42)
+                                    Image {
+                                        anchors.centerIn: parent
+                                        source: "qrc:/qt/qml/Valise/qml/valise-logo.svg"
+                                        sourceSize: Qt.size(28, 28)
+                                        width: 26; height: 26
+                                        smooth: true
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+                                    RowLayout {
+                                        spacing: 8
+                                        Text { text: "Valise"; color: Theme.foreground; font.pixelSize: 16; font.weight: Font.DemiBold }
+                                        Rectangle {
+                                            radius: 6
+                                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
+                                            border.width: 1
+                                            border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.38)
+                                            implicitWidth: verTxt.implicitWidth + 14
+                                            implicitHeight: 20
+                                            Text {
+                                                id: verTxt
+                                                anchors.centerIn: parent
+                                                text: "v" + Daemon.appVersion
+                                                color: Theme.accent
+                                                font.family: "monospace"
+                                                font.pixelSize: 11
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
+                                    }
+                                    Text { text: "Your private pocket vault"; color: Theme.muted; font.pixelSize: 12 }
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                text: "Local-first encrypted file sync across your computer, server, and phone — strictly over home Wi-Fi or direct Wi-Fi Direct, with zero cloud relays."
+                                color: Theme.muted
+                                font.pixelSize: 13
+                            }
+
+                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text { text: "Developed by"; color: Theme.muted; font.pixelSize: 12 }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    text: "z1d0v"
+                                    color: Theme.accent
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: Qt.openUrlExternally("https://github.com/z1d0v/valise")
+                                    }
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text { text: "Privacy"; color: Theme.muted; font.pixelSize: 12 }
+                                Item { Layout.fillWidth: true }
+                                Text { text: "100% local · Zero cloud or tracking"; color: Theme.foreground; font.family: "monospace"; font.pixelSize: 11 }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text { text: "Encryption"; color: Theme.muted; font.pixelSize: 12 }
+                                Item { Layout.fillWidth: true }
+                                Text { text: "Noise v2 · ECDSA P-256 · AES-256-GCM"; color: Theme.foreground; font.family: "monospace"; font.pixelSize: 11 }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text { text: "License"; color: Theme.muted; font.pixelSize: 12 }
+                                Item { Layout.fillWidth: true }
+                                Text { text: "MIT"; color: Theme.foreground; font.family: "monospace"; font.pixelSize: 11 }
+                            }
+                        }
+                    }
+
                     Item { height: 24 }
                 }
             }

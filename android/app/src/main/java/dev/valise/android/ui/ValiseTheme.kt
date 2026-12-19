@@ -40,6 +40,8 @@ data class ValisePalette(
     val onGold: Color,
     val green: Color,
     val greenWash: Color,
+    val amber: Color,
+    val amberWash: Color,
     val danger: Color,
     val dangerWash: Color,
     val scrim: Color,
@@ -63,6 +65,8 @@ val DarkValisePalette = ValisePalette(
     onGold = Color(0xFF000000),
     green = Color(0xFF69B883),
     greenWash = Color(0x1E69B883),
+    amber = Color(0xFFE59A38),
+    amberWash = Color(0x22E59A38),
     danger = Color(0xFFD9534F),
     dangerWash = Color(0x22D9534F),
     scrim = Color(0xBB000000),
@@ -86,6 +90,8 @@ val LightValisePalette = ValisePalette(
     onGold = Color(0xFFF9F6F0),
     green = Color(0xFF2F7A4D),
     greenWash = Color(0x1E2F7A4D),
+    amber = Color(0xFFC87414),
+    amberWash = Color(0x1FC87414),
     danger = Color(0xFFB3302A),
     dangerWash = Color(0x1EB3302A),
     scrim = Color(0x7A161310),
@@ -110,6 +116,8 @@ object ValiseColors {
     val OnGold: Color @Composable @ReadOnlyComposable get() = LocalValisePalette.current.onGold
     val Green: Color @Composable @ReadOnlyComposable get() = LocalValisePalette.current.green
     val GreenWash: Color @Composable @ReadOnlyComposable get() = LocalValisePalette.current.greenWash
+    val Amber: Color @Composable @ReadOnlyComposable get() = LocalValisePalette.current.amber
+    val AmberWash: Color @Composable @ReadOnlyComposable get() = LocalValisePalette.current.amberWash
     val Danger: Color @Composable @ReadOnlyComposable get() = LocalValisePalette.current.danger
     val DangerWash: Color @Composable @ReadOnlyComposable get() = LocalValisePalette.current.dangerWash
     val Scrim: Color @Composable @ReadOnlyComposable get() = LocalValisePalette.current.scrim

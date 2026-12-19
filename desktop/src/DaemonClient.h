@@ -32,6 +32,7 @@ class DaemonClient : public QObject {
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY filesChanged)
     Q_PROPERTY(QVariantList fileEntries READ fileEntries NOTIFY filesChanged)
     Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
+    Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
 
 public:
     explicit DaemonClient(const QString &apiBase, QObject *parent = nullptr);
@@ -59,6 +60,13 @@ public:
     QString searchQuery() const { return m_searchQuery; }
     QVariantList fileEntries() const { return m_fileEntries; }
     QString toastMessage() const { return m_toastMessage; }
+    QString appVersion() const {
+#ifdef VALISE_VERSION
+        return QStringLiteral(VALISE_VERSION);
+#else
+        return QStringLiteral("0.9.4");
+#endif
+    }
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void refreshFiles();
