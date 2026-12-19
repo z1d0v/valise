@@ -55,6 +55,7 @@ ApplicationWindow {
     property bool pickerShowHidden: false
     property var pickerPlaces: []
     property var pickerSubdirs: []
+    readonly property string pickerTargetPath: root.pickerSelectedPath.length > 0 ? root.pickerSelectedPath : root.pickerDir
 
     function prettyLocalPath(p) {
         if (!p) return "";
@@ -62,10 +63,6 @@ ApplicationWindow {
         if (home && p === home) return "~";
         if (home && p.indexOf(home + "/") === 0) return "~" + p.slice(home.length);
         return p;
-    }
-
-    function pickerTargetPath() {
-        return root.pickerSelectedPath.length > 0 ? root.pickerSelectedPath : root.pickerDir;
     }
 
     function navigatePicker(dirPath) {
@@ -1240,7 +1237,7 @@ ApplicationWindow {
                             Layout.alignment: Qt.AlignHCenter
                             Layout.topMargin: 6
                             spacing: 10
-                            ActionBtn { text: "+ Include Folder"; onClicked: Daemon.pickAndImportFolder() }
+                            ActionBtn { text: "+ Include Folder"; onClicked: root.openFolderPicker() }
                             ActionBtn { text: "+ Include Files"; primary: true; onClicked: Daemon.pickAndImportFiles() }
                         }
                     }
@@ -3109,8 +3106,10 @@ ApplicationWindow {
                                     // Explicit open-folder chevron button (always enters folder cleanly)
                                     Rectangle {
                                         visible: !!modelData.has_subdirs
-                                        width: 26
-                                        height: 26
+                                        Layout.preferredWidth: 26
+                                        Layout.preferredHeight: 26
+                                        implicitWidth: 26
+                                        implicitHeight: 26
                                         radius: 6
                                         color: openSubMa.containsMouse ? Theme.surface : "transparent"
                                         Text {
@@ -3188,7 +3187,7 @@ ApplicationWindow {
                             font.pixelSize: 11
                         }
                         Text {
-                            text: root.prettyLocalPath(root.pickerTargetPath())
+                            text: root.prettyLocalPath(root.pickerTargetPath)
                             color: Theme.foreground
                             font.pixelSize: 12
                             font.family: "monospace"
@@ -3204,10 +3203,10 @@ ApplicationWindow {
 
                     ActionBtn {
                         primary: true
-                        enabled: root.pickerTargetPath().length > 0
-                        text: "Include \"" + Daemon.dirBaseName(root.pickerTargetPath()) + "\""
+                        enabled: root.pickerTargetPath.length > 0
+                        text: "Include \"" + Daemon.dirBaseName(root.pickerTargetPath) + "\""
                         onClicked: {
-                            const chosen = root.pickerTargetPath();
+                            const chosen = root.pickerTargetPath;
                             root.showFolderPicker = false;
                             Daemon.importFolderPath(chosen);
                         }
