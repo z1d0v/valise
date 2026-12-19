@@ -1010,6 +1010,13 @@ ApplicationWindow {
                                 return parts.join(" · ");
                             }
                         }
+
+                        ActionBtn {
+                            subtle: true
+                            text: "Cancel"
+                            implicitHeight: 24
+                            onClicked: Daemon.cancelTransfer()
+                        }
                     }
                 }
 

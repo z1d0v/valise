@@ -535,6 +535,14 @@ void DaemonClient::syncNow() {
     postJson(QStringLiteral("/api/sync"), {}, QStringLiteral("Sync complete"), true);
 }
 
+void DaemonClient::cancelTransfer() {
+    m_progress.insert(QStringLiteral("active"), false);
+    m_progress.insert(QStringLiteral("phase"), QStringLiteral("idle"));
+    emit stateChanged();
+    postJson(QStringLiteral("/api/transfer/cancel"), {}, QStringLiteral("Transfer cancelled"), true);
+    QTimer::singleShot(250, this, [this]() { refresh(); refreshFiles(); });
+}
+
 void DaemonClient::syncAddr(const QString &addr) {
     postJson(QStringLiteral("/api/sync"), {{QStringLiteral("addr"), addr}}, QStringLiteral("Synced"), true);
 }

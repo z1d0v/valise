@@ -2,7 +2,9 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -30,27 +32,68 @@ fn reset_progress(progress: &Option<ProgressHandle>) {
     );
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false)
+}
+
 #[cfg(target_os = "linux")]
-fn copy_file_fast(src: &Path, dst: &Path) -> Result<u64> {
+fn copy_file_fast(src: &Path, dst: &Path, cancel: Option<&AtomicBool>) -> Result<u64> {
     use std::os::unix::io::AsRawFd;
     const FICLONE: libc::c_ulong = 0x4004_9409;
-    let src_file = fs::File::open(src)?;
+    if is_cancelled(cancel) {
+        bail!("Import cancelled");
+    }
+    let mut src_file = fs::File::open(src)?;
     let meta = src_file.metadata()?;
-    let dst_file = fs::File::create(dst)?;
+    let mut dst_file = fs::File::create(dst)?;
     let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
     if rc == 0 {
         let _ = dst_file.set_permissions(meta.permissions());
         drop(dst_file);
         return Ok(meta.len());
     }
-    drop(dst_file);
-    drop(src_file);
-    Ok(fs::copy(src, dst)?)
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        if is_cancelled(cancel) {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            bail!("Import cancelled");
+        }
+        let n = src_file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst_file.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    let _ = dst_file.set_permissions(meta.permissions());
+    Ok(total)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn copy_file_fast(src: &Path, dst: &Path) -> Result<u64> {
-    Ok(fs::copy(src, dst)?)
+fn copy_file_fast(src: &Path, dst: &Path, cancel: Option<&AtomicBool>) -> Result<u64> {
+    if is_cancelled(cancel) {
+        bail!("Import cancelled");
+    }
+    let mut src_file = fs::File::open(src)?;
+    let mut dst_file = fs::File::create(dst)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        if is_cancelled(cancel) {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            bail!("Import cancelled");
+        }
+        let n = src_file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst_file.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok(total)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -235,7 +278,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
         if s.is_dir() {
             count += copy_dir_recursive(&s, &d)?;
         } else if s.is_file() {
-            copy_file_fast(&s, &d)?;
+            copy_file_fast(&s, &d, None)?;
             count += 1;
         }
     }
@@ -251,10 +294,17 @@ fn copy_dir_recursive_progress(
     bytes_total: u64,
     started_at: Instant,
     progress: &Option<ProgressHandle>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<usize> {
+    if is_cancelled(cancel) {
+        bail!("Import cancelled");
+    }
     fs::create_dir_all(dst)?;
     let mut count = 0usize;
     for entry in fs::read_dir(src)?.flatten() {
+        if is_cancelled(cancel) {
+            bail!("Import cancelled");
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_internal_name(&name) {
             continue;
@@ -271,9 +321,10 @@ fn copy_dir_recursive_progress(
                 bytes_total,
                 started_at,
                 progress,
+                cancel,
             )?;
         } else if s.is_file() {
-            let copied = copy_file_fast(&s, &d)?;
+            let copied = copy_file_fast(&s, &d, cancel)?;
             *files_done += 1;
             *bytes_done += copied;
             count += 1;
@@ -348,7 +399,7 @@ pub fn validate_import_sources(root: &Path, target_rel_dir: &str, source_paths: 
 }
 
 pub fn import_into_drive(root: &Path, target_rel_dir: &str, source_paths: &[String]) -> Result<usize> {
-    import_into_drive_with_progress(root, target_rel_dir, source_paths, &None)
+    import_into_drive_with_progress(root, target_rel_dir, source_paths, &None, None)
 }
 
 pub fn import_into_drive_with_progress(
@@ -356,6 +407,7 @@ pub fn import_into_drive_with_progress(
     target_rel_dir: &str,
     source_paths: &[String],
     progress: &Option<ProgressHandle>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<usize> {
     if !root.exists() {
         fs::create_dir_all(root)?;
@@ -374,6 +426,10 @@ pub fn import_into_drive_with_progress(
     let mut files_total = 0usize;
     let mut bytes_total = 0u64;
     for src in &sources {
+        if is_cancelled(cancel) {
+            reset_progress(progress);
+            bail!("Import cancelled");
+        }
         if src.is_dir() {
             for e in WalkDir::new(src)
                 .follow_links(false)
@@ -420,47 +476,67 @@ pub fn import_into_drive_with_progress(
     }
 
     let mut imported = 0usize;
-    for src in &sources {
-        let Some(base_name) = src.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let dst = unique_dest_path(&dst_dir, base_name);
-        if src.is_dir() {
-            imported += copy_dir_recursive_progress(
-                src,
-                &dst,
-                &mut files_done,
-                files_total,
-                &mut bytes_done,
-                bytes_total,
-                started_at,
-                progress,
-            )?;
-        } else if src.is_file() {
-            let copied = copy_file_fast(src, &dst)?;
-            files_done += 1;
-            bytes_done += copied;
-            imported += 1;
-            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
-            update_progress(
-                progress,
-                TransferProgress {
-                    active: true,
-                    phase: "importing".into(),
-                    peer_name: String::new(),
-                    folder_id: crate::DEFAULT_VAULT_ID.into(),
-                    current_file: base_name.to_string(),
-                    files_done,
+    let mut created_targets: Vec<PathBuf> = Vec::new();
+    let res: Result<usize> = (|| {
+        for src in &sources {
+            if is_cancelled(cancel) {
+                bail!("Import cancelled");
+            }
+            let Some(base_name) = src.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let dst = unique_dest_path(&dst_dir, base_name);
+            created_targets.push(dst.clone());
+            if src.is_dir() {
+                imported += copy_dir_recursive_progress(
+                    src,
+                    &dst,
+                    &mut files_done,
                     files_total,
-                    bytes_done,
+                    &mut bytes_done,
                     bytes_total,
-                    speed_bps: (bytes_done as f64 / elapsed) as u64,
-                },
-            );
+                    started_at,
+                    progress,
+                    cancel,
+                )?;
+            } else if src.is_file() {
+                let copied = copy_file_fast(src, &dst, cancel)?;
+                files_done += 1;
+                bytes_done += copied;
+                imported += 1;
+                let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+                update_progress(
+                    progress,
+                    TransferProgress {
+                        active: true,
+                        phase: "importing".into(),
+                        peer_name: String::new(),
+                        folder_id: crate::DEFAULT_VAULT_ID.into(),
+                        current_file: base_name.to_string(),
+                        files_done,
+                        files_total,
+                        bytes_done,
+                        bytes_total,
+                        speed_bps: (bytes_done as f64 / elapsed) as u64,
+                    },
+                );
+            }
+        }
+        Ok(imported)
+    })();
+
+    reset_progress(progress);
+    if res.is_err() && is_cancelled(cancel) {
+        // Roll back partial destination folders/files created by this cancelled import
+        for path in created_targets {
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
-    reset_progress(progress);
-    Ok(imported)
+    res
 }
 
 pub fn delete_drive_item(root: &Path, rel_path: &str) -> Result<()> {
@@ -648,7 +724,7 @@ fn file_mode(_meta: &fs::Metadata) -> u32 {
 /// Scans a single folder, updating the SQLite index incrementally.
 /// Unchanged files (same size & mtime_ms) are skipped without re-hashing.
 pub fn scan_folder(db: &StateDb, folder: &FolderRecord, device_id: &str) -> Result<ScanStats> {
-    scan_folder_with_progress(db, folder, device_id, &None)
+    scan_folder_with_progress(db, folder, device_id, &None, None)
 }
 
 pub fn scan_folder_with_progress(
@@ -656,6 +732,7 @@ pub fn scan_folder_with_progress(
     folder: &FolderRecord,
     device_id: &str,
     progress: &Option<ProgressHandle>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ScanStats> {
     let root = PathBuf::from(&folder.local_path);
     if !root.exists() {
@@ -753,6 +830,12 @@ pub fn scan_folder_with_progress(
     let mut bytes_done = 0u64;
 
     for (idx, (abs_path, rel_path, size, mtime_ms, mode)) in to_chunk.into_iter().enumerate() {
+        if is_cancelled(cancel) {
+            if report_indexing {
+                reset_progress(progress);
+            }
+            return Ok(stats);
+        }
         if report_indexing {
             let short_name = rel_path.rsplit('/').next().unwrap_or(&rel_path).to_string();
             let elapsed = started_at.elapsed().as_secs_f64().max(0.05);

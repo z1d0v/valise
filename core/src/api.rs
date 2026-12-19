@@ -292,6 +292,7 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                         let d = daemon.clone();
                         let target_dir = req.target_dir.clone();
                         let source_paths = req.source_paths.clone();
+                        d.reset_cancel();
                         tokio::task::spawn_blocking(move || {
                             let prog = Some(d.progress.clone());
                             if let Err(e) = import_into_drive_with_progress(
@@ -299,12 +300,20 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                                 &target_dir,
                                 &source_paths,
                                 &prog,
+                                Some(d.cancel_flag.as_ref()),
                             ) {
-                                eprintln!("[valise] import error: {e:#}");
+                                if !d.is_cancelled() {
+                                    eprintln!("[valise] import error: {e:#}");
+                                }
+                                return;
+                            }
+                            if d.is_cancelled() {
                                 return;
                             }
                             d.rescan_all_folders_with_progress(true);
-                            d.trigger_mesh_relay();
+                            if !d.is_cancelled() {
+                                d.trigger_mesh_relay();
+                            }
                         });
                         send_json(&mut stream, 200, json!({ "ok": true, "queued": true })).await?
                     }
@@ -525,6 +534,10 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
             }
             Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
         },
+        ("POST", "/api/transfer/cancel") => {
+            daemon.cancel_active();
+            send_json(&mut stream, 200, json!({ "ok": true })).await?;
+        }
         ("POST", "/api/sync") => {
             let req = serde_json::from_slice::<SyncReq>(body).unwrap_or(SyncReq { addr: None });
             if let Some(addr) = req.addr {

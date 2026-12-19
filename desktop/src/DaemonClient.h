@@ -104,6 +104,7 @@ public:
 
     Q_INVOKABLE void startLocalDaemon();
     Q_INVOKABLE void syncNow();
+    Q_INVOKABLE void cancelTransfer();
     Q_INVOKABLE void syncAddr(const QString &addr);
     Q_INVOKABLE void pairAddr(const QString &addr);
     Q_INVOKABLE void approvePair(const QString &deviceId);

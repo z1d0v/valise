@@ -435,6 +435,8 @@ private fun ValiseApp(
     var initialLoaded by remember { mutableStateOf(false) }
     var refreshSeq by remember { mutableIntStateOf(0) }
     var syncing by remember { mutableStateOf(false) }
+    var importingLabel by remember { mutableStateOf<String?>(null) }
+    var activeTransferJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var progress by remember { mutableStateOf(TransferProgress()) }
 
     // Sync revision tracking for truthful Green / Orange / Muted header status dot:
@@ -599,6 +601,17 @@ private fun ValiseApp(
         scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
     }
 
+    fun cancelActiveTransfer() {
+        activeTransferJob?.cancel()
+        activeTransferJob = null
+        SyncEngine.cancelActiveTransfer()
+        syncing = false
+        importingLabel = null
+        progress = TransferProgress()
+        refreshUi()
+        showToast("Transfer cancelled")
+    }
+
     // Collect ALL reachable trusted endpoints (deduplicated: live LAN mDNS -> Wi-Fi Direct -> saved lastAddr)
     fun collectReachableTrustedEndpoints(peers: List<TrustedPeer> = trustedPeers): List<Triple<String?, String, Int>> {
         val trustedIds = peers.map { it.deviceId }.toSet()
@@ -651,7 +664,7 @@ private fun ValiseApp(
         }
         if (syncing) return
         syncing = true
-        scope.launch {
+        activeTransferJob = scope.launch {
             var totalPulled = 0
             var totalPushed = 0
             var syncedDevices = 0
@@ -750,7 +763,7 @@ private fun ValiseApp(
     fun runCatalogSync(host: String, port: Int, trustNow: Boolean = false, silent: Boolean = false) {
         if (syncing) return
         syncing = true
-        scope.launch {
+        activeTransferJob = scope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     syncEngine.syncWithPeer(
@@ -838,7 +851,7 @@ private fun ValiseApp(
         }
         if (syncing) return
         syncing = true
-        scope.launch {
+        activeTransferJob = scope.launch {
             var lastErr: String? = null
             var downloaded: File? = null
             for (ep in endpoints) {
@@ -878,20 +891,29 @@ private fun ValiseApp(
         NoHistoryOpenMultipleDocuments()
     ) { uris: List<Uri> ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
+        activeTransferJob = scope.launch {
             val destRel = currentPath
-            val count = withContext(Dispatchers.IO) {
-                var added = 0
-                for (uri in uris) {
-                    runCatching {
-                        LocalStorageExporter.importContentUri(ctx, uri, destRel, syncEngine)
-                        added++
+            importingLabel = if (uris.size == 1) "Adding file…" else "Adding 1 / ${uris.size} files…"
+            val count = try {
+                withContext(Dispatchers.IO) {
+                    var added = 0
+                    for ((idx, uri) in uris.withIndex()) {
+                        if (!isActive) break
+                        withContext(Dispatchers.Main) {
+                            importingLabel = if (uris.size == 1) "Adding file…" else "Adding ${idx + 1} / ${uris.size} files…"
+                        }
+                        runCatching {
+                            LocalStorageExporter.importContentUri(ctx, uri, destRel, syncEngine)
+                            added++
+                        }
                     }
+                    added
                 }
-                added
+            } finally {
+                importingLabel = null
             }
             refreshUi()
-            if (count > 0) {
+            if (count > 0 && isActive) {
                 markLocalMutation()
                 showToast("Added $count ${if (count == 1) "file" else "files"}")
                 syncAllReachable(silent = true)
@@ -904,14 +926,20 @@ private fun ValiseApp(
         NoHistoryOpenDocumentTree()
     ) { treeUri: Uri? ->
         if (treeUri == null) return@rememberLauncherForActivityResult
-        scope.launch {
+        activeTransferJob = scope.launch {
             val destRel = currentPath
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    LocalStorageExporter.importFolderTreeUri(ctx, treeUri, destRel, syncEngine)
+            importingLabel = "Adding folder…"
+            val res = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        LocalStorageExporter.importFolderTreeUri(ctx, treeUri, destRel, syncEngine)
+                    }
                 }
+            } finally {
+                importingLabel = null
             }
             refreshUi()
+            if (!isActive) return@launch
             res.onSuccess { (name, count) ->
                 markLocalMutation()
                 val summary = if (count > 0) {
@@ -962,41 +990,65 @@ private fun ValiseApp(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // Live syncing indicator: determinate transfer strip when streaming bytes,
-            // or a razor-sharp animated champagne-gold bar during handshake/catalog sync (never blocks UI)
-            if (progress.active && progress.bytesTotal > 0L) {
+            // Live transfer / upload strip with 1-tap Cancel (never blocks UI)
+            val activeLabel = importingLabel ?: if (progress.active) progress.currentFile.ifBlank { "Syncing…" } else null
+            if (activeLabel != null) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(SurfaceAlt)
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .padding(horizontal = 16.dp, vertical = 7.dp)
                 ) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         Text(
-                            progress.currentFile.ifBlank { "Syncing…" },
+                            activeLabel,
                             fontSize = 12.sp,
                             color = TextMain,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        if (importingLabel == null && progress.speedBps > 0L) {
+                            Text(
+                                "${fmtBytes(progress.speedBps)}/s",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Accent
+                            )
+                        }
                         Text(
-                            "${fmtBytes(progress.speedBps)}/s",
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = Accent
+                            text = "Cancel",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { cancelActiveTransfer() }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
                     Spacer(Modifier.height(5.dp))
-                    val frac = (progress.bytesDone.toFloat() / progress.bytesTotal.toFloat()).coerceIn(0f, 1f)
-                    LinearProgressIndicator(
-                        progress = { frac },
-                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
-                        color = Accent,
-                        trackColor = BgDark
-                    )
+                    if (importingLabel == null && progress.bytesTotal > 0L) {
+                        val frac = (progress.bytesDone.toFloat() / progress.bytesTotal.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                            color = Accent,
+                            trackColor = BgDark
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(2.dp)),
+                            color = Accent,
+                            trackColor = Accent.copy(alpha = 0.16f)
+                        )
+                    }
                 }
-            } else if (syncing || progress.active) {
+            } else if (syncing) {
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxWidth().height(2.5.dp),
                     color = Accent,

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::api::run_api_server;
 use crate::crypto::DeviceIdentity;
@@ -39,6 +39,8 @@ pub struct DaemonHandle {
     pub discovered: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     pub wifi_direct: WifiDirectManager,
     pub progress: ProgressHandle,
+    pub cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
     relay_tx: RwLock<Option<mpsc::UnboundedSender<()>>>,
     local_rev: AtomicU64,
@@ -90,6 +92,8 @@ impl DaemonHandle {
             discovered: Arc::new(RwLock::new(HashMap::new())),
             wifi_direct: WifiDirectManager::new(sync_port),
             progress: new_progress_handle(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             relay_tx: RwLock::new(None),
             local_rev: AtomicU64::new(0),
@@ -101,6 +105,26 @@ impl DaemonHandle {
             discoverable_until_ms: AtomicI64::new(0),
             always_discoverable: AtomicBool::new(false),
         }))
+    }
+
+    pub fn reset_cancel(&self) {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+    }
+
+    pub fn cancel_active(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+        if let Ok(mut w) = self.progress.write() {
+            *w = TransferProgress {
+                active: false,
+                phase: "idle".into(),
+                ..Default::default()
+            };
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
     }
 
     pub fn trigger_mesh_relay(&self) {
@@ -371,9 +395,14 @@ impl DaemonHandle {
         } else {
             None
         };
+        let cancel = if report_progress {
+            Some(self.cancel_flag.as_ref())
+        } else {
+            None
+        };
         if let Ok(folders) = self.db.list_folders() {
             for f in folders.into_iter().filter(|f| f.enabled) {
-                match scan_folder_with_progress(&self.db, &f, &self.identity.device_id, &prog) {
+                match scan_folder_with_progress(&self.db, &f, &self.identity.device_id, &prog, cancel) {
                     Ok(stats) => {
                         if stats.added_or_updated > 0 || stats.deleted > 0 {
                             self.note_local_changes(&stats.changed_paths, stats.deleted > 0);
@@ -387,19 +416,36 @@ impl DaemonHandle {
         }
     }
 
+    async fn run_cancellable_outbound(&self, addr: &str, trust_now: bool) -> Result<SessionSummary> {
+        self.reset_cancel();
+        let res = tokio::select! {
+            r = sync_with_peer_progress(
+                addr,
+                &self.identity,
+                &self.device_name,
+                &self.db,
+                trust_now,
+                Some(self.progress.clone()),
+            ) => r,
+            _ = self.cancel_notify.notified() => {
+                if let Ok(mut w) = self.progress.write() {
+                    *w = TransferProgress {
+                        active: false,
+                        phase: "idle".into(),
+                        ..Default::default()
+                    };
+                }
+                Err(anyhow::anyhow!("Transfer cancelled"))
+            }
+        };
+        res
+    }
+
     pub async fn sync_addr(&self, addr: &str, trust_now: bool) -> Result<SessionSummary> {
         let _guard = self.sync_lock.lock().await;
         self.rescan_all_folders();
         self.syncing_active.store(true, Ordering::SeqCst);
-        let res = sync_with_peer_progress(
-            addr,
-            &self.identity,
-            &self.device_name,
-            &self.db,
-            trust_now,
-            Some(self.progress.clone()),
-        )
-        .await;
+        let res = self.run_cancellable_outbound(addr, trust_now).await;
         self.syncing_active.store(false, Ordering::SeqCst);
         let summary = res?;
         if summary.trusted {
@@ -449,15 +495,7 @@ impl DaemonHandle {
                 let _guard = self.sync_lock.lock().await;
                 self.rescan_all_folders();
                 self.syncing_active.store(true, Ordering::SeqCst);
-                let res = sync_with_peer_progress(
-                    &addr,
-                    &self.identity,
-                    &self.device_name,
-                    &self.db,
-                    false,
-                    Some(self.progress.clone()),
-                )
-                .await;
+                let res = self.run_cancellable_outbound(&addr, false).await;
                 self.syncing_active.store(false, Ordering::SeqCst);
                 match res {
                     Ok(res) => {
@@ -510,15 +548,27 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                 d.rescan_all_folders();
                 let pairing = d.is_pairing_open();
                 d.syncing_active.store(true, Ordering::SeqCst);
-                let res = handle_incoming_session_with_progress(
-                    stream,
-                    &d.identity,
-                    &d.device_name,
-                    &d.db,
-                    pairing,
-                    Some(d.progress.clone()),
-                )
-                .await;
+                d.reset_cancel();
+                let res = tokio::select! {
+                    r = handle_incoming_session_with_progress(
+                        stream,
+                        &d.identity,
+                        &d.device_name,
+                        &d.db,
+                        pairing,
+                        Some(d.progress.clone()),
+                    ) => r,
+                    _ = d.cancel_notify.notified() => {
+                        if let Ok(mut w) = d.progress.write() {
+                            *w = TransferProgress {
+                                active: false,
+                                phase: "idle".into(),
+                                ..Default::default()
+                            };
+                        }
+                        Err(anyhow::anyhow!("Transfer cancelled"))
+                    }
+                };
                 d.syncing_active.store(false, Ordering::SeqCst);
                 match res {
                     Ok(summary) => {
@@ -612,15 +662,7 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                         let _guard = sync_daemon.sync_lock.lock().await;
                         sync_daemon.rescan_all_folders();
                         sync_daemon.syncing_active.store(true, Ordering::SeqCst);
-                        let res = sync_with_peer_progress(
-                            &addr,
-                            &sync_daemon.identity,
-                            &sync_daemon.device_name,
-                            &sync_daemon.db,
-                            false,
-                            Some(sync_daemon.progress.clone()),
-                        )
-                        .await;
+                        let res = sync_daemon.run_cancellable_outbound(&addr, false).await;
                         sync_daemon.syncing_active.store(false, Ordering::SeqCst);
                         if let Ok(summary) = res {
                             if summary.trusted {

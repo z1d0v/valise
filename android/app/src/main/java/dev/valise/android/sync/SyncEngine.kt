@@ -20,6 +20,8 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TRASH_DIR = ".valise-trash"
 private const val STAGE_DIR = ".valise-stage"
@@ -97,6 +99,20 @@ class SyncEngine(
     companion object {
         // Serializes concurrent foreground & inbound sessions across a 3-device mesh to prevent partial-sync races
         private val sessionLock = Any()
+        private val cancelRequested = AtomicBoolean(false)
+        @Volatile
+        private var activeSocket: Socket? = null
+
+        fun cancelActiveTransfer() {
+            cancelRequested.set(true)
+            runCatching { activeSocket?.close() }
+        }
+    }
+
+    private fun checkNotCancelled() {
+        if (cancelRequested.get()) {
+            throw CancellationException("Transfer cancelled")
+        }
     }
 
     private val gson = Gson()
@@ -1146,8 +1162,10 @@ class SyncEngine(
             // Stream missing chunks directly to encrypted disk staging dir in bounded batches
             var folderRx = 0L
             for (batch in neededOrder.chunked(BLOCK_BATCH_SIZE)) {
+                checkNotCancelled()
                 sendCtrl(enc, mapOf("type" to "request_blocks", "folder_id" to folder.folderId, "hashes" to batch))
                 while (true) {
+                    checkNotCancelled()
                     val (ft, body) = enc.readFrame()
                     if (ft == FRAME_TYPE_BLOCK) {
                         val (hash, bytes) = decodeBlockFrame(body)
@@ -1401,6 +1419,7 @@ class SyncEngine(
                 var sent = 0
                 val missing = mutableListOf<String>()
                 for (h in requested) {
+                    checkNotCancelled()
                     val loc = chunkIdx[h]
                     if (loc != null) {
                         val (srcFile, relPath, meta) = loc
@@ -1451,9 +1470,17 @@ class SyncEngine(
         onlyRelPath: String? = null,
         onProgress: (TransferProgress) -> Unit = {}
     ): SyncResult = synchronized(sessionLock) {
+        cancelRequested.set(false)
         val socket = Socket()
-        socket.connect(InetSocketAddress(host, port), 5000)
-        socket.soTimeout = 60_000
+        activeSocket = socket
+        try {
+            socket.connect(InetSocketAddress(host, port), 5000)
+            socket.soTimeout = 60_000
+        } catch (t: Throwable) {
+            if (activeSocket === socket) activeSocket = null
+            runCatching { socket.close() }
+            throw t
+        }
 
         val (enc, peerInfo) = handshakeClient(socket, identity, deviceName)
         try {
@@ -1521,6 +1548,7 @@ class SyncEngine(
                 bytesSent = bytesTx
             )
         } finally {
+            if (activeSocket === socket) activeSocket = null
             onProgress(TransferProgress(active = false, phase = "idle"))
             enc.close()
         }
@@ -1535,10 +1563,17 @@ class SyncEngine(
         selectiveCatalogOnly: Boolean = false,
         onProgress: (TransferProgress) -> Unit = {}
     ): SyncResult = synchronized(sessionLock) {
+        cancelRequested.set(false)
+        activeSocket = socket
         socket.soTimeout = 60_000
         val remoteIp = socket.inetAddress?.hostAddress?.removePrefix("/") ?: "unknown"
         val remoteAddr = if (remoteIp != "unknown") "$remoteIp:${dev.valise.android.crypto.DEFAULT_SYNC_PORT}" else "unknown"
-        val (enc, peerInfo) = handshakeServer(socket, identity, deviceName)
+        val (enc, peerInfo) = try {
+            handshakeServer(socket, identity, deviceName)
+        } catch (t: Throwable) {
+            if (activeSocket === socket) activeSocket = null
+            throw t
+        }
         try {
             val pubB64 = Base64.getEncoder().encodeToString(peerInfo.identityPub)
             val existing = store.getTrustedPeer(peerInfo.deviceId)
@@ -1601,6 +1636,7 @@ class SyncEngine(
                 bytesSent = bytesTx
             )
         } finally {
+            if (activeSocket === socket) activeSocket = null
             onProgress(TransferProgress(active = false, phase = "idle"))
             enc.close()
         }
