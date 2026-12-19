@@ -94,8 +94,9 @@ import dev.valise.android.crypto.EncryptedFileStore
 import dev.valise.android.network.DiscoveredLanPeer
 import dev.valise.android.network.InboundSyncServer
 import dev.valise.android.network.LanDiscoveryManager
+import dev.valise.android.network.TrustedWifiGuard
 import dev.valise.android.network.WifiDirectController
-import dev.valise.android.service.ValiseSyncService
+import dev.valise.android.service.SilentSyncJobService
 import dev.valise.android.sync.DEFAULT_VAULT_ID
 import dev.valise.android.sync.DriveBrowserItem
 import dev.valise.android.sync.FolderConfig
@@ -314,7 +315,6 @@ class MainActivity : ComponentActivity() {
         val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
         }
@@ -407,12 +407,15 @@ private fun ValiseApp(
 
     val discoveredPeers by discovery.peers.collectAsState()
     val wfdState by wifiDirect.state.collectAsState()
-    val bgServiceRunning by ValiseSyncService.running.collectAsState()
 
     // 0 = Files, 1 = Pairing (Settings lives in the top-right sheet)
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var appLockEnabled by remember { mutableStateOf(uiPrefs.getBoolean("app_lock_enabled", false)) }
+    var silentWifiSync by remember {
+        mutableStateOf(uiPrefs.getBoolean(SilentSyncJobService.PREF_SILENT_WIFI_SYNC, true))
+    }
+    var trustedWifiCount by remember { mutableIntStateOf(TrustedWifiGuard.trustedNetworkCount(ctx)) }
     var currentPath by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -448,7 +451,7 @@ private fun ValiseApp(
         )
     }
     var syncStateTick by remember { mutableIntStateOf(0) }
-    var lastConnectedAtMs by remember { mutableLongStateOf(0L) }
+    var lastConnectedAtMs by remember { mutableLongStateOf(uiPrefs.getLong("sync_last_connected_ms", 0L)) }
 
     fun getPeerSyncedRev(deviceId: String): Long =
         uiPrefs.getLong("sync_peer_rev_$deviceId", -1L)
@@ -472,12 +475,17 @@ private fun ValiseApp(
             localStateRev = targetRev
             uiPrefs.edit().putLong("sync_local_rev", targetRev).apply()
         }
+        val nowMs = System.currentTimeMillis()
         lastSyncedAnyPeerRev = targetRev
         uiPrefs.edit()
             .putLong("sync_peer_rev_${res.peerId}", targetRev)
             .putLong("sync_last_any_peer_rev", targetRev)
+            .putLong("sync_last_connected_ms", nowMs)
             .apply()
-        lastConnectedAtMs = System.currentTimeMillis()
+        lastConnectedAtMs = nowMs
+        if (TrustedWifiGuard.recordCurrentWifiTrusted(ctx)) {
+            trustedWifiCount = TrustedWifiGuard.trustedNetworkCount(ctx)
+        }
         syncStateTick++
     }
 
@@ -555,8 +563,8 @@ private fun ValiseApp(
         }
     }
 
-    // Keep TCP :47747 listener active while Valise is open (coordinated with ValiseSyncService)
-    // so already-paired devices can always sync even when Stealth Mode (no mDNS broadcast) is active.
+    // Keep TCP :47747 listener active while Valise is open in the foreground
+    // so already-paired devices can sync even when Stealth Mode (no mDNS broadcast) is active.
     DisposableEffect(Unit) {
         InboundSyncServer.setForegroundActive(ctx, true) { res ->
             scope.launch(Dispatchers.Main) {
@@ -825,6 +833,12 @@ private fun ValiseApp(
             trustedPeers = peers
             syncAllReachable(silent = true)
         }
+    }
+
+    // Reconcile native silent periodic Wi-Fi JobScheduler whenever pairing or setting changes
+    LaunchedEffect(silentWifiSync, trustedPeers) {
+        SilentSyncJobService.reconcileSchedule(ctx, silentWifiSync, trustedPeers.isNotEmpty())
+        trustedWifiCount = TrustedWifiGuard.trustedNetworkCount(ctx)
     }
 
     // Automatically refresh catalog when any trusted peer appears on LAN and hasn't caught up yet
@@ -1975,6 +1989,9 @@ private fun ValiseApp(
                                                         if (store.listTrustedPeers().isEmpty()) {
                                                             lastSyncedAnyPeerRev = localStateRev
                                                             uiPrefs.edit().putLong("sync_last_any_peer_rev", localStateRev).apply()
+                                                            TrustedWifiGuard.clearTrustedNetworks(ctx)
+                                                            trustedWifiCount = 0
+                                                            SilentSyncJobService.reconcileSchedule(ctx, silentWifiSync, false)
                                                         }
                                                         refreshUi()
                                                     },
@@ -2793,11 +2810,13 @@ private fun ValiseApp(
                     showToast("App Lock disabled")
                 }
             },
-            bgServiceRunning = bgServiceRunning,
-            onToggleBgService = { enable ->
-                val intent = Intent(ctx, ValiseSyncService::class.java)
-                if (enable) ContextCompat.startForegroundService(ctx, intent)
-                else ctx.stopService(intent)
+            silentWifiSync = silentWifiSync,
+            trustedWifiCount = trustedWifiCount,
+            onToggleSilentWifiSync = { enable ->
+                silentWifiSync = enable
+                uiPrefs.edit().putBoolean(SilentSyncJobService.PREF_SILENT_WIFI_SYNC, enable).apply()
+                SilentSyncJobService.reconcileSchedule(ctx, enable, trustedPeers.isNotEmpty())
+                showToast(if (enable) "Silent Wi-Fi Sync enabled" else "Silent Wi-Fi Sync paused")
             },
             hardwareIdentity = identity.hardwareBacked,
             hardwareStorage = fileCrypto.hardwareBacked,

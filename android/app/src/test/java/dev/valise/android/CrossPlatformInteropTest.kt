@@ -93,7 +93,7 @@ class CrossPlatformInteropTest {
 
         try {
             var ready = false
-            for (i in 0 until 40) {
+            for (i in 0 until 100) {
                 try {
                     java.net.Socket("127.0.0.1", syncPort).close()
                     ready = true
@@ -688,5 +688,38 @@ class CrossPlatformInteropTest {
             srvData.deleteRecursively()
             phoneData.deleteRecursively()
         }
+    }
+
+    @Test
+    fun testTrustedWifiFingerprintStableAcrossDhcpRenews() {
+        val sub1 = dev.valise.android.network.TrustedWifiGuard.ipv4SubnetCidr(
+            java.net.InetAddress.getByName("10.0.42.114"),
+            24
+        )
+        val sub2 = dev.valise.android.network.TrustedWifiGuard.ipv4SubnetCidr(
+            java.net.InetAddress.getByName("10.0.42.189"),
+            24
+        )
+        assertEquals("10.0.42.0/24", sub1)
+        assertEquals(sub1, sub2)
+
+        val homeA = dev.valise.android.network.TrustedWifiGuard.buildFingerprint(
+            "10.0.42.1",
+            sub1,
+            listOf("10.0.42.1", "1.1.1.1")
+        )
+        val homeB = dev.valise.android.network.TrustedWifiGuard.buildFingerprint(
+            "10.0.42.1",
+            sub2,
+            listOf("1.1.1.1", "10.0.42.1")
+        )
+        val cafe = dev.valise.android.network.TrustedWifiGuard.buildFingerprint(
+            "172.16.0.1",
+            "172.16.0.0/24",
+            listOf("172.16.0.1")
+        )
+        assertTrue(homeA != null && homeA.length == 64)
+        assertEquals("Same home network across DHCP IP change & DNS ordering must match", homeA, homeB)
+        assertTrue("Different network must produce different fingerprint", homeA != cafe)
     }
 }

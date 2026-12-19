@@ -1,7 +1,7 @@
 # Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
 pkgbase=valise
 pkgname=('valise' 'valise-desktop')
-pkgver=0.9.8
+pkgver=0.9.9
 pkgrel=1
 arch=('x86_64')
 url="https://github.com/z1d0v/valise"

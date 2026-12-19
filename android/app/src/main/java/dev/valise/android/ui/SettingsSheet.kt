@@ -38,8 +38,9 @@ fun ValiseSettingsSheet(
     onThemeModeChange: (ThemeMode) -> Unit,
     appLockEnabled: Boolean,
     onToggleAppLock: (Boolean) -> Unit,
-    bgServiceRunning: Boolean,
-    onToggleBgService: (Boolean) -> Unit,
+    silentWifiSync: Boolean,
+    trustedWifiCount: Int,
+    onToggleSilentWifiSync: (Boolean) -> Unit,
     hardwareIdentity: Boolean,
     hardwareStorage: Boolean,
     events: List<SyncEventRecord>,
@@ -187,10 +188,14 @@ fun ValiseSettingsSheet(
                 onCheckedChange = onToggleAppLock
             )
             SettingsToggleRow(
-                title = "Background Sync",
-                subtitle = "Stay reachable on home Wi-Fi when the screen is off",
-                checked = bgServiceRunning,
-                onCheckedChange = onToggleBgService
+                title = "Silent Wi-Fi Sync",
+                subtitle = when {
+                    !silentWifiSync -> "Sync only when you open Valise or pull to refresh"
+                    trustedWifiCount > 0 -> "Auto-syncs silently every ~15 min on trusted home Wi-Fi · No notification"
+                    else -> "Starts automatically after your first sync on home Wi-Fi · No notification"
+                },
+                checked = silentWifiSync,
+                onCheckedChange = onToggleSilentWifiSync
             )
 
             if (events.isNotEmpty()) {

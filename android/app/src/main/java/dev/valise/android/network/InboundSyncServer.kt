@@ -19,8 +19,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 
 /**
- * Shared singleton TCP listener on :47747 coordinated between MainActivity (while open)
- * and ValiseSyncService (when Background Sync is enabled).
+ * Foreground TCP listener on :47747 active while Valise is open.
  *
  * Uses SO_REUSEADDR so rapid lifecycle transitions never hit BindException,
  * and stays completely decoupled from mDNS Discoverable announcements (Stealth by default).
@@ -30,7 +29,6 @@ object InboundSyncServer {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var foregroundActive = false
-    private var backgroundActive = false
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     @Volatile
@@ -52,18 +50,10 @@ object InboundSyncServer {
         }
     }
 
-    fun setBackgroundActive(context: Context, active: Boolean) {
-        synchronized(lock) {
-            backgroundActive = active
-            reconcileLocked(context.applicationContext)
-        }
-    }
-
     private fun reconcileLocked(appContext: Context) {
-        val shouldRun = foregroundActive || backgroundActive
-        if (shouldRun && acceptJob?.isActive != true) {
+        if (foregroundActive && acceptJob?.isActive != true) {
             startLocked(appContext)
-        } else if (!shouldRun && acceptJob != null) {
+        } else if (!foregroundActive && acceptJob != null) {
             stopLocked()
         }
     }
@@ -94,6 +84,9 @@ object InboundSyncServer {
                                 selectiveCatalogOnly = true
                             )
                         }.getOrNull()
+                        if (res != null && res.trusted) {
+                            TrustedWifiGuard.recordCurrentWifiTrusted(appContext)
+                        }
                         onSessionUpdate?.invoke(res)
                     }
                 }
