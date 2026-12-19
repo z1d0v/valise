@@ -654,7 +654,7 @@ private fun ValiseApp(
             if (!silent) {
                 when {
                     syncedDevices == 0 -> showToast("Couldn't reach paired devices on Wi-Fi")
-                    failedDevices > 0 -> showToast("Synced $syncedDevices/${endpoints.size} devices ($failedDevices offline)")
+                    failedDevices > 0 -> showToast("Synced $syncedDevices/${endpoints.size} devices ($failedDevices unreachable)")
                     totalPulled > 0 || totalPushed > 0 -> {
                         val target = if (syncedDevices == 1) lastPeerName else "$syncedDevices devices"
                         showToast("Synced with $target ($totalPulled received, $totalPushed sent)")
@@ -997,10 +997,10 @@ private fun ValiseApp(
                                 selectedItems.forEach { store.setPinned(it.relPath, true) }
                                 selectedPaths = emptySet()
                                 refreshUi()
-                                showToast("Pinned ${selectedItems.size} for offline access")
+                                showToast("Keeping ${selectedItems.size} on this device")
                                 syncAllReachable(silent = true)
                             }) {
-                                Icon(Icons.Default.OfflinePin, contentDescription = "Available offline", tint = OkGreen)
+                                Icon(Icons.Default.OfflinePin, contentDescription = "Keep on device", tint = OkGreen)
                             }
                             IconButton(onClick = {
                                 movingItems = selectedItems
@@ -1139,7 +1139,7 @@ private fun ValiseApp(
                                                             trustedPeers.isEmpty() ->
                                                                 showToast("No paired devices yet — open Pairing to connect")
                                                             else ->
-                                                                showToast("Offline · All devices up to date")
+                                                                showToast("Up to date · No paired devices nearby")
                                                         }
                                                     }
                                                     .padding(6.dp),
@@ -1276,7 +1276,7 @@ private fun ValiseApp(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    if (offlineOnly) "Offline only" else "All files",
+                                    if (offlineOnly) "On this phone" else "All files",
                                     color = if (offlineOnly) Accent else TextSub,
                                     fontSize = 12.5.sp,
                                     fontWeight = if (offlineOnly) FontWeight.SemiBold else FontWeight.Normal
@@ -1326,7 +1326,7 @@ private fun ValiseApp(
                                             Text(
                                                 when {
                                                     searchQuery.isNotBlank() -> "No matching files"
-                                                    offlineOnly -> "No cached offline files here"
+                                                    offlineOnly -> "No files kept on this phone here"
                                                     trustedPeers.isEmpty() -> "Pair your computer or server"
                                                     else -> "Your vault is empty"
                                                 },
@@ -1336,7 +1336,7 @@ private fun ValiseApp(
                                             )
                                             Text(
                                                 when {
-                                                    offlineOnly -> "Tap All files or mark items Available offline."
+                                                    offlineOnly -> "Tap All files or turn on Keep on device."
                                                     trustedPeers.isEmpty() -> "Open Pairing to connect on Wi-Fi or Direct Connect."
                                                     else -> "Pull down to sync, or tap + to add files and folders."
                                                 },
@@ -1433,7 +1433,7 @@ private fun ValiseApp(
                                             if (item.isPinned) {
                                                 Icon(
                                                     Icons.Default.OfflinePin,
-                                                    contentDescription = "Offline",
+                                                    contentDescription = "Kept on device",
                                                     tint = OkGreen,
                                                     modifier = Modifier
                                                         .align(Alignment.TopEnd)
@@ -1578,7 +1578,7 @@ private fun ValiseApp(
                                                 if (item.isPinned) {
                                                     Icon(
                                                         Icons.Default.OfflinePin,
-                                                        contentDescription = "Available offline",
+                                                        contentDescription = "Kept on device",
                                                         tint = OkGreen,
                                                         modifier = Modifier.size(14.dp)
                                                     )
@@ -2035,7 +2035,7 @@ private fun ValiseApp(
             onToggleOffline = { imgItem, pinned ->
                 store.setPinned(imgItem.relPath, pinned)
                 refreshUi()
-                showToast(if (pinned) "Saved for offline viewing" else "Unpinned from offline")
+                showToast(if (pinned) "Kept on this device" else "Removed from keep on device")
             },
             onStoreLocally = { imgItem ->
                 ensureFileCachedThen(imgItem) { cached ->
@@ -2070,7 +2070,7 @@ private fun ValiseApp(
                 store.setPinned(target.relPath, pinned)
                 viewingDocItem = target.copy(isPinned = pinned)
                 refreshUi()
-                showToast(if (pinned) "Saved for offline viewing" else "Unpinned from offline")
+                showToast(if (pinned) "Kept on this device" else "Removed from keep on device")
             },
             onStoreLocally = { target ->
                 ensureFileCachedThen(target) { cached ->
@@ -2122,8 +2122,8 @@ private fun ValiseApp(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Icon(Icons.Default.OfflinePin, contentDescription = null, tint = OkGreen)
                         Column {
-                            Text("Available offline", color = TextMain, fontSize = 14.5.sp)
-                            Text("Keep synced inside Valise", color = TextSub, fontSize = 11.5.sp)
+                            Text("Keep on device", color = TextMain, fontSize = 14.5.sp)
+                            Text("Always keep an encrypted copy in Valise", color = TextSub, fontSize = 11.5.sp)
                         }
                     }
                     Switch(

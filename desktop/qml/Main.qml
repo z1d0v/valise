@@ -489,7 +489,7 @@ ApplicationWindow {
                                       ? ("Pending (" + sidebarFooter.syncedCount + "/" + sidebarFooter.totalCount + ")")
                                       : sidebarFooter.isSynced
                                         ? "All devices synced"
-                                        : (Daemon.trustedPeers.length === 0 ? "Not paired yet" : "Offline")
+                                        : (Daemon.trustedPeers.length === 0 ? "Not paired yet" : "No devices nearby")
                             color: Theme.foreground
                             font.pixelSize: 12
                             font.weight: Font.Medium
@@ -731,7 +731,7 @@ ApplicationWindow {
                                                           ? ("Synced across " + (headerStatusDot.totalCount === 1 ? "paired device" : ("all " + headerStatusDot.totalCount + " devices")))
                                                           : Daemon.trustedPeers.length === 0
                                                             ? "No paired devices yet — open Pairing"
-                                                            : "Offline · Click to sync when devices are on Wi-Fi"
+                                                            : "No paired devices nearby · Click to check"
                                     }
 
                                     Repeater {

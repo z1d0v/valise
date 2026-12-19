@@ -247,7 +247,7 @@ fun ImageViewerOverlay(
                 IconButton(onClick = { onToggleOffline(currentItem, !currentItem.isPinned) }) {
                     Icon(
                         Icons.Default.OfflinePin,
-                        contentDescription = "Available offline",
+                        contentDescription = "Keep on device",
                         tint = if (currentItem.isPinned) OkGreen else TextSub
                     )
                 }

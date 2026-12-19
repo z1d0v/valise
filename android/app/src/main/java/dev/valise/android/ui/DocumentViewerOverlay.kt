@@ -232,7 +232,7 @@ fun DocumentViewerOverlay(
             IconButton(onClick = { onToggleOffline(item, !item.isPinned) }) {
                 Icon(
                     Icons.Default.OfflinePin,
-                    contentDescription = "Available offline",
+                    contentDescription = "Keep on device",
                     tint = if (item.isPinned) ValiseColors.Green else ValiseColors.Muted
                 )
             }

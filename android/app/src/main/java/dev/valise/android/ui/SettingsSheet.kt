@@ -156,7 +156,7 @@ fun ValiseSettingsSheet(
                     )
                 }
                 Text(
-                    text = "$cachedCount cached on phone  ·  $pinnedCount pinned offline",
+                    text = "$cachedCount on this phone  ·  $pinnedCount pinned",
                     fontSize = 12.sp,
                     color = ValiseColors.Muted
                 )
