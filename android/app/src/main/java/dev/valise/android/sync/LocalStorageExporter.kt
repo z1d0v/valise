@@ -202,7 +202,11 @@ object LocalStorageExporter {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(Intent.createChooser(intent, "Open ${readable.name}"))
+        runCatching {
+            context.startActivity(intent)
+        }.onFailure {
+            context.startActivity(Intent.createChooser(intent, "Open ${readable.name}"))
+        }
     }
 
     fun shareCachedFile(

@@ -93,8 +93,10 @@ public:
     Q_INVOKABLE void importUrls(const QVariantList &urls);
     Q_INVOKABLE void importFolderUrl(const QString &urlStr);
     Q_INVOKABLE void deleteFile(const QString &relPath);
+    Q_INVOKABLE void deleteFiles(const QStringList &relPaths);
     Q_INVOKABLE void renameFile(const QString &relPath, const QString &newName);
     Q_INVOKABLE void moveFile(const QString &relPath, const QString &targetDir);
+    Q_INVOKABLE void moveFiles(const QStringList &relPaths, const QString &targetDir);
     Q_INVOKABLE void refreshAllFolders();
     Q_INVOKABLE void openDriveItem(const QString &relPath);
     Q_INVOKABLE void openVaultFolder();

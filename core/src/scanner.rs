@@ -144,6 +144,32 @@ fn is_internal_name(name: &str) -> bool {
         || name == ".valiseignore"
 }
 
+fn dir_direct_item_count(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| !is_internal_name(&e.file_name().to_string_lossy()))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn dir_recursive_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for entry in WalkDir::new(dir)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !is_internal_name(&e.file_name().to_string_lossy()))
+        .flatten()
+    {
+        if entry.file_type().is_file() {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    total
+}
+
 pub fn list_drive_dir(root: &Path, rel_dir: &str, query: Option<&str>) -> Result<Vec<DriveEntry>> {
     if !root.exists() {
         fs::create_dir_all(root)?;
@@ -197,10 +223,18 @@ pub fn list_drive_dir(root: &Path, rel_dir: &str, query: Option<&str>) -> Result
                 name,
                 rel_path,
                 is_dir,
-                size: if is_dir { 0 } else { meta.len() },
+                size: if is_dir {
+                    dir_recursive_size(entry.path())
+                } else {
+                    meta.len()
+                },
                 mtime_ms: file_mtime_ms(&meta),
                 ext,
-                item_count: 0,
+                item_count: if is_dir {
+                    dir_direct_item_count(entry.path())
+                } else {
+                    0
+                },
             });
         }
     } else {
@@ -220,13 +254,7 @@ pub fn list_drive_dir(root: &Path, rel_dir: &str, query: Option<&str>) -> Result
                 format!("{clean_dir}/{name}")
             };
             let item_count = if is_dir {
-                fs::read_dir(&path)
-                    .map(|rd| {
-                        rd.flatten()
-                            .filter(|e| !is_internal_name(&e.file_name().to_string_lossy()))
-                            .count()
-                    })
-                    .unwrap_or(0)
+                dir_direct_item_count(&path)
             } else {
                 0
             };
@@ -242,7 +270,11 @@ pub fn list_drive_dir(root: &Path, rel_dir: &str, query: Option<&str>) -> Result
                 name,
                 rel_path,
                 is_dir,
-                size: if is_dir { 0 } else { meta.len() },
+                size: if is_dir {
+                    dir_recursive_size(&path)
+                } else {
+                    meta.len()
+                },
                 mtime_ms: file_mtime_ms(&meta),
                 ext,
                 item_count,
@@ -1133,4 +1165,46 @@ pub fn empty_trash(db: &StateDb, folder_id: &str) -> Result<usize> {
         .count();
     fs::remove_dir_all(&trash_root)?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_drive_dir_computes_recursive_folder_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("Docs/Nested")).unwrap();
+        fs::create_dir_all(root.join("Docs/.valise-trash")).unwrap();
+        fs::create_dir_all(root.join("EmptyDir")).unwrap();
+
+        fs::write(root.join("Docs/a.txt"), vec![b'a'; 120]).unwrap();
+        fs::write(root.join("Docs/Nested/b.bin"), vec![b'b'; 380]).unwrap();
+        // Internal files & trash inside folder must not inflate folder size
+        fs::write(root.join("Docs/.DS_Store"), vec![0u8; 999]).unwrap();
+        fs::write(root.join("Docs/.valise-trash/old.bin"), vec![0u8; 5000]).unwrap();
+        fs::write(root.join("root.txt"), vec![b'r'; 42]).unwrap();
+
+        let entries = list_drive_dir(root, "", None).unwrap();
+        let docs = entries.iter().find(|e| e.name == "Docs").unwrap();
+        let empty = entries.iter().find(|e| e.name == "EmptyDir").unwrap();
+        let root_file = entries.iter().find(|e| e.name == "root.txt").unwrap();
+
+        assert!(docs.is_dir);
+        assert_eq!(docs.size, 500);
+        assert_eq!(docs.item_count, 2);
+        assert!(empty.is_dir);
+        assert_eq!(empty.size, 0);
+        assert_eq!(empty.item_count, 0);
+        assert!(!root_file.is_dir);
+        assert_eq!(root_file.size, 42);
+
+        // Search mode also reports recursive folder size & direct item count
+        let found = list_drive_dir(root, "", Some("docs")).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].size, 500);
+        assert_eq!(found[0].item_count, 2);
+    }
 }

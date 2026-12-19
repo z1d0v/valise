@@ -3,9 +3,15 @@ package dev.valise.android
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.Surface
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -25,9 +31,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,7 +38,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
@@ -60,7 +62,6 @@ import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
@@ -159,6 +160,7 @@ class MainActivity : ComponentActivity() {
     private val lockedState = mutableStateOf(false)
     private val incomingShareUris = mutableStateOf<List<Uri>>(emptyList())
     private val incomingShareText = mutableStateOf<String?>(null)
+    private var rotationObserver: ContentObserver? = null
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -166,6 +168,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        applySystemRotationLock()
+        registerRotationObserver()
 
         LocalStorageExporter.clearOpenTempCache(this)
         handleIncomingShareIntent(intent)
@@ -323,6 +328,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        applySystemRotationLock()
         discovery.startDiscovery()
         wifiDirect.register()
     }
@@ -331,6 +337,56 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         discovery.stopDiscovery()
         wifiDirect.unregister()
+    }
+
+    override fun onDestroy() {
+        rotationObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
+        rotationObserver = null
+        super.onDestroy()
+    }
+
+    private fun registerRotationObserver() {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                applySystemRotationLock()
+            }
+        }
+        rotationObserver = observer
+        runCatching {
+            contentResolver.registerContentObserver(
+                Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION),
+                false,
+                observer
+            )
+            contentResolver.registerContentObserver(
+                Settings.System.getUriFor(Settings.System.USER_ROTATION),
+                false,
+                observer
+            )
+        }
+    }
+
+    /**
+     * Strictly honors Android's system rotation lock: stays locked to the user's chosen
+     * orientation (typically portrait) whenever Auto-rotate is off, and rotates freely when on.
+     */
+    private fun applySystemRotationLock() {
+        val autoRotate = runCatching {
+            Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+        }.getOrDefault(0)
+        requestedOrientation = if (autoRotate == 1) {
+            ActivityInfo.SCREEN_ORIENTATION_USER
+        } else {
+            val userRot = runCatching {
+                Settings.System.getInt(contentResolver, Settings.System.USER_ROTATION, Surface.ROTATION_0)
+            }.getOrDefault(Surface.ROTATION_0)
+            when (userRot) {
+                Surface.ROTATION_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                Surface.ROTATION_180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+                Surface.ROTATION_270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+        }
     }
 }
 
@@ -419,7 +475,6 @@ private fun ValiseApp(
     var currentPath by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var gridMode by remember { mutableStateOf(uiPrefs.getBoolean("files_grid_mode", false)) }
     var sortField by remember { mutableStateOf(DriveSortField.fromKey(uiPrefs.getString("files_sort_field", "name"))) }
     var sortAsc by remember { mutableStateOf(uiPrefs.getBoolean("files_sort_asc", true)) }
     var sortMenuOpen by remember { mutableStateOf(false) }
@@ -1323,21 +1378,6 @@ private fun ValiseApp(
                                         )
                                     }
                                 }
-                                if (driveItems.isNotEmpty() || gridMode) {
-                                    IconButton(
-                                        onClick = {
-                                            gridMode = !gridMode
-                                            uiPrefs.edit().putBoolean("files_grid_mode", gridMode).apply()
-                                        }
-                                    ) {
-                                        Icon(
-                                            imageVector = if (gridMode) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
-                                            contentDescription = if (gridMode) "List view" else "Grid view",
-                                            tint = TextSub,
-                                            modifier = Modifier.size(21.dp)
-                                        )
-                                    }
-                                }
                                 IconButton(onClick = { searchOpen = true }) {
                                     Icon(Icons.Default.Search, contentDescription = "Search", tint = TextSub)
                                 }
@@ -1516,138 +1556,6 @@ private fun ValiseApp(
                                             if (initialLoaded && !syncing && trustedPeers.isEmpty() && !offlineOnly) {
                                                 Spacer(Modifier.height(6.dp))
                                                 Button(onClick = { selectedTab = 1 }) { Text("Go to Pairing") }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else if (gridMode) {
-                            // 2-Column Visual Grid View with RAM-Only Image Thumbnails
-                            LazyVerticalGrid(
-                                columns = GridCells.Fixed(2),
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 92.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                gridItems(displayedItems, key = { it.relPath }) { item ->
-                                    val (icon, tint) = iconForItem(item)
-                                    val selected = item.relPath in selectedPaths
-                                    val isImg = !item.isDir && isImageFileName(item.name)
-                                    val thumbFile = if (isImg && item.isCached) syncEngine.resolveCachedFile(item.relPath) else null
-                                    val thumb = if (isImg) {
-                                        rememberEncryptedThumbnail(
-                                            file = thumbFile,
-                                            fileCrypto = fileCrypto,
-                                            isCached = item.isCached,
-                                            targetPx = 360
-                                        )
-                                    } else null
-
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(if (selected) ValiseColors.GoldWash else SurfaceDark)
-                                            .border(
-                                                width = if (selected) 1.5.dp else 1.dp,
-                                                color = if (selected) Accent else Hairline,
-                                                shape = RoundedCornerShape(14.dp)
-                                            )
-                                            .combinedClickable(
-                                                onClick = {
-                                                    if (selectedPaths.isNotEmpty()) toggleSelect(item.relPath)
-                                                    else openDriveItem(item)
-                                                },
-                                                onLongClick = {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    toggleSelect(item.relPath)
-                                                }
-                                            )
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(118.dp)
-                                                .background(tint.copy(alpha = 0.10f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            if (thumb != null) {
-                                                Image(
-                                                    bitmap = thumb.asImageBitmap(),
-                                                    contentDescription = item.name,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                            } else {
-                                                Icon(
-                                                    icon,
-                                                    contentDescription = null,
-                                                    tint = tint,
-                                                    modifier = Modifier.size(38.dp)
-                                                )
-                                            }
-                                            if (selected) {
-                                                Icon(
-                                                    Icons.Default.CheckCircle,
-                                                    contentDescription = "Selected",
-                                                    tint = Accent,
-                                                    modifier = Modifier
-                                                        .align(Alignment.TopStart)
-                                                        .padding(8.dp)
-                                                        .size(22.dp)
-                                                        .clip(CircleShape)
-                                                        .background(ValiseColors.Bg)
-                                                )
-                                            }
-                                            if (item.isPinned) {
-                                                Icon(
-                                                    Icons.Default.OfflinePin,
-                                                    contentDescription = "Kept on device",
-                                                    tint = OkGreen,
-                                                    modifier = Modifier
-                                                        .align(Alignment.TopEnd)
-                                                        .padding(8.dp)
-                                                        .size(18.dp)
-                                                        .clip(CircleShape)
-                                                        .background(ValiseColors.Bg.copy(alpha = 0.78f))
-                                                        .padding(1.dp)
-                                                )
-                                            }
-                                        }
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    item.name,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = if (item.isDir) FontWeight.SemiBold else FontWeight.Medium,
-                                                    color = TextMain,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    if (item.isDir) "${item.itemCount} ${if (item.itemCount == 1) "item" else "items"}"
-                                                    else fmtBytes(item.size),
-                                                    fontSize = 11.sp,
-                                                    color = TextSub,
-                                                    maxLines = 1
-                                                )
-                                            }
-                                            IconButton(
-                                                onClick = { activeItemSheet = item },
-                                                modifier = Modifier.size(32.dp)
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.MoreVert,
-                                                    contentDescription = "Options",
-                                                    tint = TextSub,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
                                             }
                                         }
                                     }

@@ -436,6 +436,19 @@ void DaemonClient::deleteFile(const QString &relPath) {
              true);
 }
 
+void DaemonClient::deleteFiles(const QStringList &relPaths) {
+    if (relPaths.isEmpty()) return;
+    if (relPaths.size() == 1) {
+        deleteFile(relPaths.first());
+        return;
+    }
+    postJson(QStringLiteral("/api/files/delete-batch"),
+             {{QStringLiteral("rel_paths"), relPaths}},
+             QStringLiteral("Moved ") + QString::number(relPaths.size()) + QStringLiteral(" items to Trash"),
+             true);
+    QTimer::singleShot(250, this, [this]() { refresh(); refreshFiles(); });
+}
+
 void DaemonClient::renameFile(const QString &relPath, const QString &newName) {
     const QString clean = newName.trimmed();
     if (clean.isEmpty()) return;
@@ -453,6 +466,21 @@ void DaemonClient::moveFile(const QString &relPath, const QString &targetDir) {
               {QStringLiteral("target_dir"), targetDir}},
              QStringLiteral("Moved to ") + destLabel,
              true);
+}
+
+void DaemonClient::moveFiles(const QStringList &relPaths, const QString &targetDir) {
+    if (relPaths.isEmpty()) return;
+    if (relPaths.size() == 1) {
+        moveFile(relPaths.first(), targetDir);
+        return;
+    }
+    const QString destLabel = targetDir.isEmpty() ? QStringLiteral("My Files") : targetDir.section(QLatin1Char('/'), -1);
+    postJson(QStringLiteral("/api/files/move-batch"),
+             {{QStringLiteral("rel_paths"), relPaths},
+              {QStringLiteral("target_dir"), targetDir}},
+             QStringLiteral("Moved ") + QString::number(relPaths.size()) + QStringLiteral(" items to ") + destLabel,
+             true);
+    QTimer::singleShot(250, this, [this]() { refresh(); refreshFiles(); });
 }
 
 void DaemonClient::refreshAllFolders() {
@@ -489,6 +517,10 @@ QString DaemonClient::driveItemUrl(const QString &relPath) const {
 }
 
 void DaemonClient::openLocalPath(const QString &path) {
+    // Launch directly via GIO (honors MIME inheritance and user's default app without portal chooser prompts)
+    if (QProcess::startDetached(QStringLiteral("gio"), {QStringLiteral("open"), path})) {
+        return;
+    }
     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 

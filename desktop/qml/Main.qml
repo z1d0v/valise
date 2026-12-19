@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Valise
 
 ApplicationWindow {
@@ -19,9 +20,9 @@ ApplicationWindow {
     readonly property bool anyModalOpen: showSettingsModal
                                          || showFolderPicker
                                          || previewImageRel.length > 0
-                                         || pendingDeletePath.length > 0
+                                         || pendingDeleteItems.length > 0
                                          || renamingRelPath.length > 0
-                                         || movingRelPath.length > 0
+                                         || movingItems.length > 0
                                          || confirmEmptyTrash
     readonly property bool typingInField: activeFocusItem instanceof TextInput
 
@@ -30,21 +31,38 @@ ApplicationWindow {
     property bool showSettingsModal: false
     property bool showManualIp: false
     property bool showNewFolderBar: false
-    property bool gridMode: false
     property string sortField: "name" // "name" | "modified" | "size"
     property bool sortAsc: true
 
+    // Multi-select & keyboard focus state (Files view)
+    property var selectedPaths: []
+    property int focusedIndex: -1
+    property int selectionAnchorIndex: -1
+    property string lastSelectionDir: ""
+    property string lastSelectionQuery: ""
+    readonly property bool hasSelection: root.selectedPaths.length > 0
+    readonly property bool allSelected: root.sortedFileEntries.length > 0
+                                        && root.selectedPaths.length === root.sortedFileEntries.length
+    readonly property double selectedTotalBytes: {
+        const sel = root.selectedPaths || [];
+        if (sel.length === 0) return 0;
+        const list = root.sortedFileEntries || [];
+        let sum = 0;
+        for (let i = 0; i < list.length; i++) {
+            if (sel.indexOf(list[i].rel_path) >= 0) {
+                sum += Number(list[i].size || 0);
+            }
+        }
+        return sum;
+    }
+
     property string previewImageRel: ""
     property string previewImageName: ""
-    property string pendingDeletePath: ""
-    property string pendingDeleteName: ""
-    property bool pendingDeleteIsDir: false
+    property var pendingDeleteItems: []
     property string renamingRelPath: ""
     property string renamingOriginalName: ""
     property bool renamingIsDir: false
-    property string movingRelPath: ""
-    property string movingName: ""
-    property bool movingIsDir: false
+    property var movingItems: []
     property bool confirmEmptyTrash: false
 
     // Native theme-matched Folder Picker modal state (100% unambiguous subfolder selection!)
@@ -109,9 +127,7 @@ ApplicationWindow {
             if (field === "modified") {
                 cmp = Number(a.mtime_ms || 0) - Number(b.mtime_ms || 0);
             } else if (field === "size") {
-                const sa = a.is_dir ? Number(a.item_count || 0) : Number(a.size || 0);
-                const sb = b.is_dir ? Number(b.item_count || 0) : Number(b.size || 0);
-                cmp = sa - sb;
+                cmp = Number(a.size || 0) - Number(b.size || 0);
             } else {
                 cmp = String(a.name || "").toLowerCase().localeCompare(String(b.name || "").toLowerCase());
             }
@@ -188,7 +204,147 @@ ApplicationWindow {
         return b;
     }
 
+    function formatEntrySize(entry) {
+        if (!entry) return "—";
+        const sz = Number(entry.size || 0);
+        if (entry.is_dir) {
+            if (sz > 0) return Daemon.formatBytes(sz);
+            return Number(entry.item_count || 0) === 0 ? "Empty" : "0 B";
+        }
+        return sz > 0 ? Daemon.formatBytes(sz) : "0 B";
+    }
+
+    function formatFolderTooltip(entry) {
+        if (!entry || !entry.is_dir) return "";
+        const cnt = Number(entry.item_count || 0);
+        const sz = Number(entry.size || 0);
+        if (cnt === 0 && sz === 0) return "Empty folder";
+        const itemsTxt = cnt + (cnt === 1 ? " item" : " items");
+        return sz > 0 ? (itemsTxt + " · " + Daemon.formatBytes(sz) + " total") : itemsTxt;
+    }
+
+    function isSelected(relPath) {
+        return root.selectedPaths.indexOf(relPath) >= 0;
+    }
+
+    function clearSelection(resetFocus) {
+        root.selectedPaths = [];
+        root.selectionAnchorIndex = -1;
+        if (resetFocus) root.focusedIndex = -1;
+    }
+
+    function selectAllEntries() {
+        const list = root.sortedFileEntries || [];
+        let out = [];
+        for (let i = 0; i < list.length; i++) out.push(list[i].rel_path);
+        root.selectedPaths = out;
+        if (list.length > 0 && root.selectionAnchorIndex < 0) {
+            root.selectionAnchorIndex = 0;
+        }
+        if (list.length > 0 && root.focusedIndex < 0) {
+            root.focusedIndex = 0;
+        }
+    }
+
+    function ensureIndexVisible(idx) {
+        if (idx < 0 || idx >= root.sortedFileEntries.length) return;
+        fileList.positionViewAtIndex(idx, ListView.Contain);
+    }
+
+    function selectSingleIndex(idx) {
+        const list = root.sortedFileEntries || [];
+        if (idx < 0 || idx >= list.length) return;
+        root.focusedIndex = idx;
+        root.selectionAnchorIndex = idx;
+        root.selectedPaths = [list[idx].rel_path];
+        root.ensureIndexVisible(idx);
+    }
+
+    function toggleIndexSelection(idx) {
+        const list = root.sortedFileEntries || [];
+        if (idx < 0 || idx >= list.length) return;
+        const p = list[idx].rel_path;
+        let next = root.selectedPaths.slice();
+        const existing = next.indexOf(p);
+        if (existing >= 0) {
+            next.splice(existing, 1);
+        } else {
+            next.push(p);
+        }
+        root.selectedPaths = next;
+        root.focusedIndex = idx;
+        root.selectionAnchorIndex = idx;
+        root.ensureIndexVisible(idx);
+    }
+
+    function selectRangeTo(idx) {
+        const list = root.sortedFileEntries || [];
+        if (idx < 0 || idx >= list.length) return;
+        const anchor = (root.selectionAnchorIndex >= 0 && root.selectionAnchorIndex < list.length)
+                       ? root.selectionAnchorIndex
+                       : (root.focusedIndex >= 0 && root.focusedIndex < list.length ? root.focusedIndex : idx);
+        const lo = Math.min(anchor, idx);
+        const hi = Math.max(anchor, idx);
+        let next = [];
+        for (let i = lo; i <= hi; i++) next.push(list[i].rel_path);
+        root.selectedPaths = next;
+        root.selectionAnchorIndex = anchor;
+        root.focusedIndex = idx;
+        root.ensureIndexVisible(idx);
+    }
+
+    function handleItemClick(idx, item, modifiers) {
+        if (modifiers & Qt.ShiftModifier) {
+            root.selectRangeTo(idx);
+        } else if (modifiers & Qt.ControlModifier) {
+            root.toggleIndexSelection(idx);
+        } else {
+            root.selectSingleIndex(idx);
+        }
+    }
+
+    function moveFocusBy(delta, extendRange) {
+        const list = root.sortedFileEntries || [];
+        if (list.length === 0) return;
+        let nextIdx = root.focusedIndex;
+        if (nextIdx < 0) {
+            nextIdx = delta >= 0 ? 0 : (list.length - 1);
+        } else {
+            nextIdx = Math.max(0, Math.min(list.length - 1, nextIdx + delta));
+        }
+        if (extendRange) root.selectRangeTo(nextIdx);
+        else root.selectSingleIndex(nextIdx);
+    }
+
+    function moveFocusTo(targetIdx, extendRange) {
+        const list = root.sortedFileEntries || [];
+        if (list.length === 0) return;
+        const clamped = Math.max(0, Math.min(list.length - 1, targetIdx));
+        if (extendRange) root.selectRangeTo(clamped);
+        else root.selectSingleIndex(clamped);
+    }
+
+    function selectedEntries() {
+        const list = root.sortedFileEntries || [];
+        const sel = root.selectedPaths || [];
+        let out = [];
+        for (let i = 0; i < list.length; i++) {
+            if (sel.indexOf(list[i].rel_path) >= 0) out.push(list[i]);
+        }
+        return out;
+    }
+
+    function focusedOrSelectedSingleItem() {
+        const list = root.sortedFileEntries || [];
+        if (root.focusedIndex >= 0 && root.focusedIndex < list.length) {
+            return list[root.focusedIndex];
+        }
+        const sel = root.selectedEntries();
+        return sel.length > 0 ? sel[0] : null;
+    }
+
     function openItemDefault(item) {
+        if (!item) return;
         if (item.is_dir) {
             Daemon.browsePath(item.rel_path);
         } else if (root.isImageExt(item.ext)) {
@@ -200,6 +356,7 @@ ApplicationWindow {
     }
 
     function startRename(item) {
+        if (!item) return;
         root.renamingRelPath = item.rel_path;
         root.renamingOriginalName = item.name;
         root.renamingIsDir = !!item.is_dir;
@@ -209,25 +366,75 @@ ApplicationWindow {
     }
 
     function startMove(item) {
-        root.movingRelPath = item.rel_path;
-        root.movingName = item.name;
-        root.movingIsDir = !!item.is_dir;
+        if (!item) return;
+        root.movingItems = [item];
+        moveOverlay.focusIdx = 0;
+        Daemon.refreshAllFolders();
+    }
+
+    function startMoveSelected() {
+        const items = root.selectedEntries();
+        if (items.length === 0) return;
+        root.movingItems = items;
+        moveOverlay.focusIdx = 0;
         Daemon.refreshAllFolders();
     }
 
     function startDelete(item) {
-        root.pendingDeletePath = item.rel_path;
-        root.pendingDeleteName = item.name;
-        root.pendingDeleteIsDir = !!item.is_dir;
+        if (!item) return;
+        root.pendingDeleteItems = [item];
+    }
+
+    function startDeleteSelected() {
+        let items = root.selectedEntries();
+        if (items.length === 0) {
+            const single = root.focusedOrSelectedSingleItem();
+            if (single) items = [single];
+        }
+        if (items.length === 0) return;
+        root.pendingDeleteItems = items;
+    }
+
+    // Keep selection coherent when navigating folders, searching, or deleting items
+    Connections {
+        target: Daemon
+        function onFilesChanged() {
+            if (Daemon.currentPath !== root.lastSelectionDir || Daemon.searchQuery !== root.lastSelectionQuery) {
+                root.lastSelectionDir = Daemon.currentPath;
+                root.lastSelectionQuery = Daemon.searchQuery;
+                root.clearSelection(true);
+                return;
+            }
+            const list = root.sortedFileEntries || [];
+            if (root.selectedPaths.length > 0) {
+                let valid = {};
+                for (let i = 0; i < list.length; i++) valid[list[i].rel_path] = true;
+                let kept = [];
+                for (let j = 0; j < root.selectedPaths.length; j++) {
+                    if (valid[root.selectedPaths[j]]) kept.push(root.selectedPaths[j]);
+                }
+                if (kept.length !== root.selectedPaths.length) {
+                    root.selectedPaths = kept;
+                }
+            }
+            if (root.focusedIndex >= list.length) {
+                root.focusedIndex = list.length - 1;
+            }
+        }
     }
 
     // Keyboard-first shortcuts (cleanly disabled while typing or in modals)
     Shortcut {
-        sequence: "/"
-        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField
+        sequences: ["/", "Ctrl+F"]
+        enabled: root.currentTab === 0 && !root.anyModalOpen && (!root.typingInField || (activeFocusItem !== searchFieldWide && activeFocusItem !== searchFieldCompact))
         onActivated: {
-            if (mainStack.stackToolbar) searchFieldCompact.forceActiveFocus();
-            else searchFieldWide.forceActiveFocus();
+            if (mainStack.stackToolbar) {
+                searchFieldCompact.forceActiveFocus();
+                searchFieldCompact.selectAll();
+            } else {
+                searchFieldWide.forceActiveFocus();
+                searchFieldWide.selectAll();
+            }
         }
     }
     Shortcut {
@@ -237,6 +444,24 @@ ApplicationWindow {
             root.showNewFolderBar = true;
             inlineFolderName.text = "";
             inlineFolderName.forceActiveFocus();
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+A"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.selectAllEntries()
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField
+        onActivated: {
+            if (root.showNewFolderBar) {
+                root.showNewFolderBar = false;
+            } else if (root.selectedPaths.length > 0) {
+                root.clearSelection(false);
+            } else if (Daemon.searchQuery.length > 0) {
+                Daemon.setSearchQuery("");
+            }
         }
     }
     Shortcut {
@@ -250,8 +475,183 @@ ApplicationWindow {
         onActivated: Daemon.navigateUp()
     }
     Shortcut {
+        sequence: "Down"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.moveFocusBy(1, false)
+    }
+    Shortcut {
+        sequence: "Up"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.moveFocusBy(-1, false)
+    }
+    Shortcut {
+        sequence: "Shift+Down"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.moveFocusBy(1, true)
+    }
+    Shortcut {
+        sequence: "Shift+Up"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.moveFocusBy(-1, true)
+    }
+    Shortcut {
+        sequence: "Left"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && Daemon.currentPath.length > 0
+        onActivated: Daemon.navigateUp()
+    }
+    Shortcut {
+        sequence: "Right"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: {
+            const item = root.focusedOrSelectedSingleItem();
+            if (item && item.is_dir) Daemon.browsePath(item.rel_path);
+        }
+    }
+    Shortcut {
+        sequence: "Home"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.moveFocusTo(0, false)
+    }
+    Shortcut {
+        sequence: "Shift+Home"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.moveFocusTo(0, true)
+    }
+    Shortcut {
+        sequence: "End"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.moveFocusTo(root.sortedFileEntries.length - 1, false)
+    }
+    Shortcut {
+        sequence: "Shift+End"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: root.moveFocusTo(root.sortedFileEntries.length - 1, true)
+    }
+    Shortcut {
+        sequence: "Space"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: {
+            const idx = root.focusedIndex >= 0 ? root.focusedIndex : 0;
+            root.toggleIndexSelection(idx);
+        }
+    }
+    Shortcut {
+        sequences: ["Return", "Enter"]
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: {
+            const item = root.focusedOrSelectedSingleItem();
+            if (item) root.openItemDefault(item);
+        }
+    }
+    Shortcut {
+        sequence: "Delete"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && (root.selectedPaths.length > 0 || root.focusedIndex >= 0)
+        onActivated: root.startDeleteSelected()
+    }
+    Shortcut {
+        sequence: "F2"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField
+        onActivated: {
+            const sel = root.selectedEntries();
+            if (sel.length === 1) {
+                root.startRename(sel[0]);
+            } else if (sel.length === 0 && root.focusedIndex >= 0 && root.focusedIndex < root.sortedFileEntries.length) {
+                root.startRename(root.sortedFileEntries[root.focusedIndex]);
+            }
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+1"
+        enabled: !root.anyModalOpen
+        onActivated: { root.currentTab = 0; Daemon.refreshFiles(); }
+    }
+    Shortcut {
+        sequence: "Ctrl+2"
+        enabled: !root.anyModalOpen
+        onActivated: root.currentTab = 1
+    }
+    Shortcut {
+        sequence: "Ctrl+3"
+        enabled: !root.anyModalOpen
+        onActivated: root.currentTab = 2
+    }
+    Shortcut {
         sequence: "Ctrl+,"
         onActivated: root.showSettingsModal = !root.showSettingsModal
+    }
+
+    // Crisp monochrome 24x24 vector line icons (never hijacked by system color emoji fonts!)
+    component LineGlyph: Item {
+        id: lineGlyph
+        property string name: "trash"
+        property int iconSize: 16
+        property color glyphColor: Theme.muted
+        property real strokeWidth: 1.75
+        implicitWidth: iconSize
+        implicitHeight: iconSize
+
+        readonly property string svgPath: {
+            if (name === "trash") {
+                return "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5";
+            }
+            if (name === "settings") {
+                return "M12 8.75a3.25 3.25 0 1 0 0 6.5a3.25 3.25 0 1 0 0-6.5"
+                     + "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33a1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
+            }
+            return "";
+        }
+
+        Shape {
+            anchors.fill: parent
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeColor: lineGlyph.glyphColor
+                fillColor: "transparent"
+                strokeWidth: lineGlyph.strokeWidth
+                capStyle: ShapePath.RoundCap
+                joinStyle: ShapePath.RoundJoin
+                scale: Qt.size(lineGlyph.iconSize / 24.0, lineGlyph.iconSize / 24.0)
+                PathSvg { path: lineGlyph.svgPath }
+            }
+        }
+    }
+
+    component TrashGlyph: LineGlyph {
+        name: "trash"
+    }
+
+    component SelectionCheck: Rectangle {
+        property bool checked: false
+        property bool partial: false
+        readonly property alias hovered: checkHover.containsMouse
+        signal toggled()
+
+        implicitWidth: 18
+        implicitHeight: 18
+        radius: 5
+        color: (checked || partial) ? Theme.accent : "transparent"
+        border.width: (checked || partial) ? 0 : 1.5
+        border.color: checkHover.containsMouse ? Theme.accent : Theme.muted
+
+        Text {
+            visible: parent.checked || parent.partial
+            anchors.centerIn: parent
+            text: parent.checked ? "✓" : "−"
+            color: Theme.onAccent
+            font.pixelSize: 11
+            font.weight: Font.Bold
+        }
+        MouseArea {
+            id: checkHover
+            anchors.fill: parent
+            anchors.margins: -6
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: function(mouse) {
+                mouse.accepted = true;
+                parent.toggled();
+            }
+        }
     }
 
     component ActionBtn: Button {
@@ -361,9 +761,9 @@ ApplicationWindow {
                 // Pure Workspace Navigation: Files · Pairing · Trash
                 Repeater {
                     model: [
-                        { label: "Files", icon: "▣" },
-                        { label: "Pairing", icon: "◎" },
-                        { label: "Trash", icon: "⌫" }
+                        { label: "Files", icon: "▣", trash: false },
+                        { label: "Pairing", icon: "◎", trash: false },
+                        { label: "Trash", icon: "", trash: true }
                     ]
                     delegate: Rectangle {
                         required property int index
@@ -380,13 +780,24 @@ ApplicationWindow {
                             anchors.leftMargin: root.compactRail ? 0 : 12
                             anchors.rightMargin: root.compactRail ? 0 : 12
                             spacing: 10
-                            Text {
-                                text: modelData.icon
-                                color: root.currentTab === index ? Theme.accent : Theme.muted
-                                font.pixelSize: root.compactRail ? 16 : 14
+                            Item {
                                 Layout.alignment: Qt.AlignVCenter | (root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft)
                                 Layout.fillWidth: root.compactRail
-                                horizontalAlignment: root.compactRail ? Text.AlignHCenter : Text.AlignLeft
+                                Layout.preferredWidth: root.compactRail ? 20 : 18
+                                Layout.preferredHeight: 18
+                                Text {
+                                    visible: !modelData.trash
+                                    anchors.centerIn: parent
+                                    text: modelData.icon
+                                    color: root.currentTab === index ? Theme.accent : Theme.muted
+                                    font.pixelSize: root.compactRail ? 16 : 14
+                                }
+                                TrashGlyph {
+                                    visible: !!modelData.trash
+                                    anchors.centerIn: parent
+                                    iconSize: root.compactRail ? 16 : 15
+                                    glyphColor: root.currentTab === index ? Theme.accent : Theme.muted
+                                }
                             }
                             Text {
                                 visible: !root.compactRail
@@ -458,13 +869,17 @@ ApplicationWindow {
                         anchors.leftMargin: root.compactRail ? 0 : 12
                         anchors.rightMargin: root.compactRail ? 0 : 12
                         spacing: 10
-                        Text {
-                            text: "⚙"
-                            color: root.showSettingsModal ? Theme.accent : Theme.muted
-                            font.pixelSize: 15
+                        Item {
                             Layout.alignment: Qt.AlignVCenter | (root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft)
                             Layout.fillWidth: root.compactRail
-                            horizontalAlignment: root.compactRail ? Text.AlignHCenter : Text.AlignLeft
+                            Layout.preferredWidth: root.compactRail ? 20 : 18
+                            Layout.preferredHeight: 18
+                            LineGlyph {
+                                anchors.centerIn: parent
+                                name: "settings"
+                                iconSize: root.compactRail ? 16 : 15
+                                glyphColor: (root.showSettingsModal || settingsNavHover.containsMouse) ? Theme.accent : Theme.muted
+                            }
                         }
                         Text {
                             visible: !root.compactRail
@@ -833,6 +1248,12 @@ ApplicationWindow {
                                 text: Daemon.searchQuery
                                 onTextChanged: if (text !== Daemon.searchQuery) Daemon.setSearchQuery(text)
                                 Keys.onEscapePressed: { Daemon.setSearchQuery(""); focus = false; }
+                                Keys.onDownPressed: {
+                                    if (root.sortedFileEntries.length > 0) {
+                                        focus = false;
+                                        root.moveFocusTo(0, false);
+                                    }
+                                }
                                 color: Theme.foreground
                                 placeholderTextColor: Theme.muted
                                 font.pixelSize: 13
@@ -844,16 +1265,6 @@ ApplicationWindow {
                                     border.width: 1
                                     border.color: parent.activeFocus ? Theme.accent : Theme.border
                                 }
-                            }
-
-                            ActionBtn {
-                                visible: !mainStack.stackToolbar
-                                subtle: true
-                                text: root.gridMode ? "≡" : "⊞"
-                                implicitWidth: 32
-                                ToolTip.visible: hovered
-                                ToolTip.text: root.gridMode ? "List view" : "Grid view"
-                                onClicked: root.gridMode = !root.gridMode
                             }
 
                             ActionBtn {
@@ -897,6 +1308,12 @@ ApplicationWindow {
                                 text: Daemon.searchQuery
                                 onTextChanged: if (text !== Daemon.searchQuery) Daemon.setSearchQuery(text)
                                 Keys.onEscapePressed: { Daemon.setSearchQuery(""); focus = false; }
+                                Keys.onDownPressed: {
+                                    if (root.sortedFileEntries.length > 0) {
+                                        focus = false;
+                                        root.moveFocusTo(0, false);
+                                    }
+                                }
                                 color: Theme.foreground
                                 placeholderTextColor: Theme.muted
                                 font.pixelSize: 13
@@ -908,13 +1325,6 @@ ApplicationWindow {
                                     border.width: 1
                                     border.color: parent.activeFocus ? Theme.accent : Theme.border
                                 }
-                            }
-
-                            ActionBtn {
-                                subtle: true
-                                text: root.gridMode ? "≡" : "⊞"
-                                implicitWidth: 32
-                                onClicked: root.gridMode = !root.gridMode
                             }
 
                             ActionBtn {
@@ -1115,9 +1525,93 @@ ApplicationWindow {
                     }
                 }
 
+                // Contextual Multi-Select Action Bar (appears when 1+ items are selected)
+                Rectangle {
+                    visible: root.hasSelection && root.sortedFileEntries.length > 0
+                    Layout.fillWidth: true
+                    height: 44
+                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.28)
+                    }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: root.pageMargin + 4
+                        anchors.rightMargin: root.pageMargin + 4
+                        spacing: 10
+
+                        SelectionCheck {
+                            Layout.preferredWidth: 18
+                            Layout.preferredHeight: 18
+                            checked: root.allSelected
+                            partial: root.hasSelection && !root.allSelected
+                            onToggled: root.allSelected ? root.clearSelection(false) : root.selectAllEntries()
+                        }
+
+                        Text {
+                            text: {
+                                const n = root.selectedPaths.length;
+                                const label = n + " selected";
+                                return root.selectedTotalBytes > 0
+                                       ? (label + " · " + Daemon.formatBytes(root.selectedTotalBytes))
+                                       : label;
+                            }
+                            color: Theme.foreground
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                        }
+
+                        ActionBtn {
+                            subtle: true
+                            implicitHeight: 28
+                            text: root.allSelected ? "Deselect all" : "Select all"
+                            onClicked: root.allSelected ? root.clearSelection(false) : root.selectAllEntries()
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        ActionBtn {
+                            visible: root.selectedPaths.length === 1
+                            subtle: true
+                            implicitHeight: 28
+                            text: "Rename"
+                            onClicked: {
+                                const sel = root.selectedEntries();
+                                if (sel.length === 1) root.startRename(sel[0]);
+                            }
+                        }
+
+                        ActionBtn {
+                            implicitHeight: 28
+                            text: "Move"
+                            onClicked: root.startMoveSelected()
+                        }
+
+                        ActionBtn {
+                            danger: true
+                            implicitHeight: 28
+                            text: "Delete"
+                            onClicked: root.startDeleteSelected()
+                        }
+
+                        ActionBtn {
+                            subtle: true
+                            implicitHeight: 28
+                            text: "×"
+                            implicitWidth: 28
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Clear selection (Esc)"
+                            onClicked: root.clearSelection(false)
+                        }
+                    }
+                }
+
                 // Clickable Sortable Column Headers (List View)
                 Rectangle {
-                    visible: !root.gridMode && root.sortedFileEntries.length > 0
+                    visible: root.sortedFileEntries.length > 0
                     Layout.fillWidth: true
                     height: 36
                     color: Theme.background
@@ -1127,6 +1621,14 @@ ApplicationWindow {
                         anchors.leftMargin: root.pageMargin + 4
                         anchors.rightMargin: root.pageMargin + 4
                         spacing: 12
+
+                        SelectionCheck {
+                            Layout.preferredWidth: 18
+                            Layout.preferredHeight: 18
+                            checked: root.allSelected
+                            partial: root.hasSelection && !root.allSelected
+                            onToggled: root.allSelected ? root.clearSelection(false) : root.selectAllEntries()
+                        }
 
                         Item {
                             Layout.fillWidth: true
@@ -1164,7 +1666,7 @@ ApplicationWindow {
                         }
 
                         Item {
-                            Layout.preferredWidth: mainStack.hideModifiedCol ? 68 : 90
+                            Layout.preferredWidth: mainStack.hideModifiedCol ? 78 : 96
                             height: parent.height
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
@@ -1245,16 +1747,27 @@ ApplicationWindow {
                     // === LIST VIEW ===
                     ListView {
                         id: fileList
-                        visible: !root.gridMode && root.sortedFileEntries.length > 0
+                        visible: root.sortedFileEntries.length > 0
                         anchors.fill: parent
                         clip: true
                         model: root.sortedFileEntries
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+                        // Clicking empty area below items clears selection cleanly
+                        MouseArea {
+                            anchors.fill: parent
+                            z: -1
+                            onClicked: root.clearSelection(false)
+                        }
+
                         delegate: Rectangle {
                             id: fileRow
+                            required property int index
                             required property var modelData
+                            readonly property bool isSelected: root.selectedPaths.indexOf(modelData.rel_path) >= 0
+                            readonly property bool isFocused: root.focusedIndex === index
                             readonly property bool rowHovered: rowHover.hovered
+                                                               || rowCheck.hovered
                                                                || renameBtn.hovered
                                                                || moveBtn.hovered
                                                                || (openBtn.visible && openBtn.hovered)
@@ -1264,14 +1777,27 @@ ApplicationWindow {
                             readonly property bool isImage: !modelData.is_dir && root.isImageExt(modelData.ext)
                             width: fileList.width
                             height: 48
-                            color: rowHovered
-                                   ? Theme.surfaceAlt
-                                   : (itemPending
-                                      ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.065)
-                                      : "transparent")
-                            Behavior on color { ColorAnimation { duration: 280 } }
+                            color: isSelected
+                                   ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, rowHovered ? 0.18 : 0.13)
+                                   : (rowHovered
+                                      ? Theme.surfaceAlt
+                                      : (itemPending
+                                         ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.065)
+                                         : "transparent"))
+                            Behavior on color { ColorAnimation { duration: 160 } }
 
                             HoverHandler { id: rowHover }
+
+                            // Crisp left accent rail for keyboard focus / selection
+                            Rectangle {
+                                visible: fileRow.isFocused || fileRow.isSelected
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                width: fileRow.isFocused ? 3 : 2
+                                color: Theme.accent
+                                opacity: fileRow.isFocused ? 1.0 : 0.55
+                            }
 
                             Rectangle {
                                 anchors.bottom: parent.bottom
@@ -1287,8 +1813,12 @@ ApplicationWindow {
                             MouseArea {
                                 id: rowArea
                                 anchors.fill: parent
+                                acceptedButtons: Qt.LeftButton
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: root.openItemDefault(modelData)
+                                onClicked: function(mouse) {
+                                    root.handleItemClick(fileRow.index, fileRow.modelData, mouse.modifiers);
+                                }
+                                onDoubleClicked: root.openItemDefault(fileRow.modelData)
                             }
 
                             RowLayout {
@@ -1297,10 +1827,23 @@ ApplicationWindow {
                                 anchors.rightMargin: root.pageMargin + 4
                                 spacing: 12
 
+                                // Multi-select checkbox (always aligned; shows on hover or when selecting)
+                                SelectionCheck {
+                                    id: rowCheck
+                                    Layout.preferredWidth: 18
+                                    Layout.preferredHeight: 18
+                                    checked: fileRow.isSelected
+                                    opacity: (fileRow.isSelected || fileRow.rowHovered || root.hasSelection) ? 1.0 : 0.0
+                                    Behavior on opacity { NumberAnimation { duration: 110 } }
+                                    onToggled: root.toggleIndexSelection(fileRow.index)
+                                }
+
                                 // Clean Icon Tile OR Local Image Thumbnail
                                 Rectangle {
-                                    width: 32
-                                    height: 32
+                                    Layout.preferredWidth: 32
+                                    Layout.preferredHeight: 32
+                                    implicitWidth: 32
+                                    implicitHeight: 32
                                     radius: 7
                                     clip: true
                                     color: Qt.rgba(
@@ -1327,26 +1870,28 @@ ApplicationWindow {
                                     }
                                 }
 
-                                // Name + subtle pending-sync amber indicator
+                                // Full-width Name + subtle pending-sync amber indicator (zero premature truncation!)
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    Layout.minimumWidth: 60
+                                    Layout.minimumWidth: 80
                                     spacing: 8
                                     Text {
+                                        id: rowNameText
                                         text: modelData.name
                                         color: Theme.foreground
                                         font.pixelSize: 14
                                         font.weight: modelData.is_dir ? Font.Medium : Font.Normal
-                                        elide: Text.ElideRight
+                                        elide: Text.ElideMiddle
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
-                                        Layout.maximumWidth: implicitWidth
                                     }
                                     Rectangle {
                                         id: rowPendingDot
                                         visible: fileRow.itemPending
-                                        width: 6
-                                        height: 6
+                                        Layout.preferredWidth: 6
+                                        Layout.preferredHeight: 6
+                                        implicitWidth: 6
+                                        implicitHeight: 6
                                         radius: 3
                                         color: root.amberColor
                                         SequentialAnimation on opacity {
@@ -1366,7 +1911,6 @@ ApplicationWindow {
                                         ToolTip.visible: rowPendingArea.containsMouse
                                         ToolTip.text: fileRow.syncInFlight ? "Syncing to paired devices…" : "Waiting to sync to paired devices"
                                     }
-                                    Item { Layout.fillWidth: true }
                                 }
 
                                 // Modified Date
@@ -1378,14 +1922,27 @@ ApplicationWindow {
                                     Layout.preferredWidth: 130
                                 }
 
-                                // Size or Item Count
-                                Text {
-                                    text: modelData.is_dir
-                                          ? (modelData.item_count + (modelData.item_count === 1 ? " item" : " items"))
-                                          : Daemon.formatBytes(modelData.size)
-                                    color: Theme.muted
-                                    font.pixelSize: 13
-                                    Layout.preferredWidth: mainStack.hideModifiedCol ? 68 : 90
+                                // Size (full recursive byte size for folders & byte size for files)
+                                Item {
+                                    Layout.preferredWidth: mainStack.hideModifiedCol ? 78 : 96
+                                    Layout.fillHeight: true
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: parent.width
+                                        text: root.formatEntrySize(modelData)
+                                        color: Theme.muted
+                                        font.pixelSize: 13
+                                        elide: Text.ElideRight
+                                    }
+                                    MouseArea {
+                                        id: sizeHoverArea
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        acceptedButtons: Qt.NoButton
+                                    }
+                                    ToolTip.visible: modelData.is_dir && sizeHoverArea.containsMouse
+                                    ToolTip.delay: 200
+                                    ToolTip.text: root.formatFolderTooltip(modelData)
                                 }
 
                                 // Hover-only row actions: Rename, Move, Open Externally (files only), Delete
@@ -1401,7 +1958,7 @@ ApplicationWindow {
                                         text: "✎"
                                         implicitWidth: 32
                                         ToolTip.visible: hovered
-                                        ToolTip.text: "Rename"
+                                        ToolTip.text: "Rename (F2)"
                                         onClicked: root.startRename(modelData)
                                     }
                                     ActionBtn {
@@ -1435,189 +1992,15 @@ ApplicationWindow {
                                         text: "×"
                                         implicitWidth: 32
                                         ToolTip.visible: hovered
-                                        ToolTip.text: "Move to Trash"
+                                        ToolTip.text: "Move to Trash (Del)"
                                         onClicked: root.startDelete(modelData)
                                     }
                                 }
                             }
-                        }
-                    }
 
-                    // === VISUAL 2+ COLUMN GRID VIEW WITH LIVE LOCAL IMAGE THUMBNAILS ===
-                    GridView {
-                        id: fileGrid
-                        visible: root.gridMode && root.sortedFileEntries.length > 0
-                        anchors.fill: parent
-                        anchors.leftMargin: root.pageMargin
-                        anchors.rightMargin: root.pageMargin
-                        anchors.topMargin: 14
-                        anchors.bottomMargin: 14
-                        clip: true
-                        readonly property int colCount: Math.max(2, Math.floor(width / 195))
-                        cellWidth: Math.floor(width / colCount)
-                        cellHeight: 196
-                        model: root.sortedFileEntries
-                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-
-                        delegate: Item {
-                            id: gridCell
-                            required property var modelData
-                            width: fileGrid.cellWidth
-                            height: fileGrid.cellHeight
-
-                            Rectangle {
-                                id: gridCard
-                                readonly property bool hovered: gridHover.hovered || gRename.hovered || gMove.hovered || gDel.hovered
-                                readonly property bool itemPending: Daemon.pendingPaths.indexOf(gridCell.modelData.rel_path) >= 0
-                                readonly property bool isImage: !gridCell.modelData.is_dir && root.isImageExt(gridCell.modelData.ext)
-                                anchors.fill: parent
-                                anchors.margins: 6
-                                radius: 12
-                                clip: true
-                                color: hovered
-                                       ? Theme.surfaceAlt
-                                       : (itemPending
-                                          ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.08)
-                                          : Theme.surface)
-                                border.width: 1
-                                border.color: hovered ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45) : Theme.border
-                                Behavior on color { ColorAnimation { duration: 160 } }
-
-                                HoverHandler { id: gridHover }
-
-                                MouseArea {
-                                    anchors.fill: parent
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.openItemDefault(gridCell.modelData)
-                                }
-
-                                ColumnLayout {
-                                    anchors.fill: parent
-                                    spacing: 0
-
-                                    // Preview Banner
-                                    Rectangle {
-                                        Layout.fillWidth: true
-                                        Layout.fillHeight: true
-                                        clip: true
-                                        color: Qt.rgba(
-                                            root.fileIconColor(gridCell.modelData.is_dir, gridCell.modelData.ext).r,
-                                            root.fileIconColor(gridCell.modelData.is_dir, gridCell.modelData.ext).g,
-                                            root.fileIconColor(gridCell.modelData.is_dir, gridCell.modelData.ext).b,
-                                            0.09
-                                        )
-
-                                        Image {
-                                            visible: gridCard.isImage
-                                            anchors.fill: parent
-                                            source: gridCard.isImage ? Daemon.driveItemUrl(gridCell.modelData.rel_path) : ""
-                                            sourceSize: Qt.size(320, 220)
-                                            fillMode: Image.PreserveAspectCrop
-                                            asynchronous: true
-                                            smooth: true
-                                        }
-
-                                        Text {
-                                            visible: !gridCard.isImage
-                                            anchors.centerIn: parent
-                                            text: root.fileIconGlyph(gridCell.modelData.is_dir, gridCell.modelData.ext)
-                                            color: root.fileIconColor(gridCell.modelData.is_dir, gridCell.modelData.ext)
-                                            font.pixelSize: 32
-                                        }
-
-                                        // Subtle pending amber indicator in top-left corner
-                                        Rectangle {
-                                            visible: gridCard.itemPending
-                                            anchors.top: parent.top
-                                            anchors.left: parent.left
-                                            anchors.margins: 8
-                                            width: 8
-                                            height: 8
-                                            radius: 4
-                                            color: root.amberColor
-                                        }
-
-                                        // Floating hover toolbar in top-right corner
-                                        Rectangle {
-                                            anchors.top: parent.top
-                                            anchors.right: parent.right
-                                            anchors.margins: 6
-                                            radius: 8
-                                            color: Qt.rgba(Theme.background.r, Theme.background.g, Theme.background.b, 0.88)
-                                            border.width: 1
-                                            border.color: Theme.border
-                                            implicitWidth: gActionsRow.implicitWidth + 4
-                                            implicitHeight: 30
-                                            opacity: gridCard.hovered ? 1.0 : 0.0
-                                            Behavior on opacity { NumberAnimation { duration: 110 } }
-
-                                            Row {
-                                                id: gActionsRow
-                                                anchors.centerIn: parent
-                                                spacing: 0
-                                                ActionBtn {
-                                                    id: gRename
-                                                    subtle: true
-                                                    text: "✎"
-                                                    implicitWidth: 28
-                                                    implicitHeight: 28
-                                                    leftPadding: 4; rightPadding: 4
-                                                    ToolTip.visible: hovered
-                                                    ToolTip.text: "Rename"
-                                                    onClicked: root.startRename(gridCell.modelData)
-                                                }
-                                                ActionBtn {
-                                                    id: gMove
-                                                    subtle: true
-                                                    text: "↳"
-                                                    implicitWidth: 28
-                                                    implicitHeight: 28
-                                                    leftPadding: 4; rightPadding: 4
-                                                    ToolTip.visible: hovered
-                                                    ToolTip.text: "Move"
-                                                    onClicked: root.startMove(gridCell.modelData)
-                                                }
-                                                ActionBtn {
-                                                    id: gDel
-                                                    subtle: true
-                                                    danger: true
-                                                    text: "×"
-                                                    implicitWidth: 28
-                                                    implicitHeight: 28
-                                                    leftPadding: 4; rightPadding: 4
-                                                    ToolTip.visible: hovered
-                                                    ToolTip.text: "Move to Trash"
-                                                    onClicked: root.startDelete(gridCell.modelData)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Card Footer Metadata
-                                    ColumnLayout {
-                                        Layout.fillWidth: true
-                                        Layout.margins: 10
-                                        spacing: 2
-                                        Text {
-                                            text: gridCell.modelData.name
-                                            color: Theme.foreground
-                                            font.pixelSize: 13
-                                            font.weight: gridCell.modelData.is_dir ? Font.DemiBold : Font.Medium
-                                            elide: Text.ElideRight
-                                            Layout.fillWidth: true
-                                        }
-                                        Text {
-                                            text: gridCell.modelData.is_dir
-                                                  ? (gridCell.modelData.item_count + (gridCell.modelData.item_count === 1 ? " item" : " items"))
-                                                  : Daemon.formatBytes(gridCell.modelData.size)
-                                            color: Theme.muted
-                                            font.pixelSize: 11
-                                            elide: Text.ElideRight
-                                            Layout.fillWidth: true
-                                        }
-                                    }
-                                }
-                            }
+                            ToolTip.visible: rowNameText.truncated && fileRow.rowHovered && !renameBtn.hovered && !moveBtn.hovered && !delBtn.hovered && !(openBtn.visible && openBtn.hovered) && !sizeHoverArea.containsMouse
+                            ToolTip.delay: 420
+                            ToolTip.text: modelData.name
                         }
                     }
 
@@ -2124,12 +2507,13 @@ ApplicationWindow {
                         anchors.centerIn: parent
                         width: Math.min(360, parent.width - 48)
                         spacing: 8
-                        Text {
-                            text: "⌫"
-                            color: Theme.muted
-                            font.pixelSize: 30
-                            opacity: 0.5
+                        TrashGlyph {
+                            iconSize: 34
+                            glyphColor: Theme.muted
+                            opacity: 0.52
                             Layout.alignment: Qt.AlignHCenter
+                            Layout.preferredWidth: 34
+                            Layout.preferredHeight: 34
                         }
                         Text {
                             text: "Trash is empty"
@@ -2675,17 +3059,66 @@ ApplicationWindow {
         }
     }
 
-    // === MOVE TO FOLDER MODAL ===
+    // === MOVE TO FOLDER MODAL (Supports single & multi-select + keyboard navigation) ===
     Rectangle {
         id: moveOverlay
-        visible: root.movingRelPath.length > 0
+        visible: root.movingItems.length > 0
         anchors.fill: parent
         color: Qt.rgba(0, 0, 0, 0.60)
         focus: visible
         z: 60
-        Keys.onEscapePressed: root.movingRelPath = ""
 
-        MouseArea { anchors.fill: parent; onClicked: root.movingRelPath = "" }
+        property int focusIdx: 0
+        readonly property var availableMoveTargets: {
+            const items = root.movingItems || [];
+            let blockedDirs = [];
+            for (let k = 0; k < items.length; k++) {
+                if (items[k].is_dir) blockedDirs.push(items[k].rel_path);
+            }
+            let out = [];
+            for (let i = 0; i < Daemon.allFolders.length; i++) {
+                const d = Daemon.allFolders[i];
+                let blocked = false;
+                for (let b = 0; b < blockedDirs.length; b++) {
+                    if (d === blockedDirs[b] || d.indexOf(blockedDirs[b] + "/") === 0) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked) out.push(d);
+            }
+            return out;
+        }
+
+        function confirmMoveTo(targetDir) {
+            const items = root.movingItems || [];
+            let paths = [];
+            for (let i = 0; i < items.length; i++) paths.push(items[i].rel_path);
+            root.movingItems = [];
+            root.clearSelection(false);
+            if (paths.length > 0) Daemon.moveFiles(paths, targetDir);
+        }
+
+        Keys.onEscapePressed: root.movingItems = []
+        Keys.onPressed: function(ev) {
+            const list = moveOverlay.availableMoveTargets || [];
+            if (list.length === 0) return;
+            if (ev.key === Qt.Key_Down) {
+                moveOverlay.focusIdx = Math.min(list.length - 1, moveOverlay.focusIdx + 1);
+                moveTargetList.positionViewAtIndex(moveOverlay.focusIdx, ListView.Contain);
+                ev.accepted = true;
+            } else if (ev.key === Qt.Key_Up) {
+                moveOverlay.focusIdx = Math.max(0, moveOverlay.focusIdx - 1);
+                moveTargetList.positionViewAtIndex(moveOverlay.focusIdx, ListView.Contain);
+                ev.accepted = true;
+            } else if (ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter) {
+                const idx = Math.max(0, Math.min(list.length - 1, moveOverlay.focusIdx));
+                moveOverlay.confirmMoveTo(list[idx]);
+                ev.accepted = true;
+            }
+        }
+
+        MouseArea { anchors.fill: parent; onClicked: root.movingItems = [] }
 
         CleanCard {
             anchors.centerIn: parent
@@ -2699,7 +3132,9 @@ ApplicationWindow {
                 anchors.margins: 20
                 spacing: 12
                 Text {
-                    text: "Move \"" + root.movingName + "\" to…"
+                    text: root.movingItems.length === 1
+                          ? ("Move \"" + root.movingItems[0].name + "\" to…")
+                          : ("Move " + root.movingItems.length + " items to…")
                     color: Theme.foreground
                     font.pixelSize: 15
                     font.weight: Font.DemiBold
@@ -2707,26 +3142,24 @@ ApplicationWindow {
                     Layout.fillWidth: true
                 }
                 ListView {
+                    id: moveTargetList
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
-                    model: {
-                        const blocked = root.movingIsDir ? root.movingRelPath : "";
-                        let out = [];
-                        for (let i = 0; i < Daemon.allFolders.length; i++) {
-                            const d = Daemon.allFolders[i];
-                            if (blocked.length > 0 && (d === blocked || d.indexOf(blocked + "/") === 0)) continue;
-                            out.push(d);
-                        }
-                        return out;
-                    }
+                    model: moveOverlay.availableMoveTargets
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                     delegate: Rectangle {
+                        required property int index
                         required property string modelData
+                        readonly property bool isCurr: moveOverlay.focusIdx === index
                         width: ListView.view.width
                         height: 40
                         radius: 8
-                        color: mvRowHover.containsMouse ? Theme.surfaceAlt : "transparent"
+                        color: isCurr
+                               ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
+                               : (mvRowHover.containsMouse ? Theme.surfaceAlt : "transparent")
+                        border.width: isCurr ? 1 : 0
+                        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
                         RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: 10
@@ -2746,48 +3179,47 @@ ApplicationWindow {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                const src = root.movingRelPath;
-                                root.movingRelPath = "";
-                                Daemon.moveFile(src, modelData);
-                            }
+                            onEntered: moveOverlay.focusIdx = index
+                            onClicked: moveOverlay.confirmMoveTo(modelData)
                         }
                     }
                 }
                 RowLayout {
                     Layout.fillWidth: true
                     Item { Layout.fillWidth: true }
-                    ActionBtn { text: "Cancel"; onClicked: root.movingRelPath = "" }
+                    ActionBtn { text: "Cancel"; onClicked: root.movingItems = [] }
                 }
             }
         }
     }
 
-    // === DELETE CONFIRMATION MODAL ===
+    // === DELETE CONFIRMATION MODAL (Supports single & multi-select) ===
     Rectangle {
         id: deleteConfirmOverlay
-        visible: root.pendingDeletePath.length > 0
+        visible: root.pendingDeleteItems.length > 0
         anchors.fill: parent
         color: Qt.rgba(0, 0, 0, 0.62)
         focus: visible
         z: 65
-        Keys.onEscapePressed: root.pendingDeletePath = ""
-        Keys.onReturnPressed: {
-            const p = root.pendingDeletePath;
-            root.pendingDeletePath = "";
-            if (p.length > 0) Daemon.deleteFile(p);
-        }
-        Keys.onEnterPressed: {
-            const p = root.pendingDeletePath;
-            root.pendingDeletePath = "";
-            if (p.length > 0) Daemon.deleteFile(p);
+
+        function confirmDelete() {
+            const items = root.pendingDeleteItems || [];
+            let paths = [];
+            for (let i = 0; i < items.length; i++) paths.push(items[i].rel_path);
+            root.pendingDeleteItems = [];
+            root.clearSelection(false);
+            if (paths.length > 0) Daemon.deleteFiles(paths);
         }
 
-        MouseArea { anchors.fill: parent; onClicked: root.pendingDeletePath = "" }
+        Keys.onEscapePressed: root.pendingDeleteItems = []
+        Keys.onReturnPressed: deleteConfirmOverlay.confirmDelete()
+        Keys.onEnterPressed: deleteConfirmOverlay.confirmDelete()
+
+        MouseArea { anchors.fill: parent; onClicked: root.pendingDeleteItems = [] }
 
         CleanCard {
             anchors.centerIn: parent
-            width: Math.min(420, root.width - 64)
+            width: Math.min(440, root.width - 64)
             implicitHeight: delDialogCol.implicitHeight + 40
             border.color: Qt.rgba(Theme.danger.r, Theme.danger.g, Theme.danger.b, 0.45)
             MouseArea { anchors.fill: parent; onClicked: {} }
@@ -2799,7 +3231,9 @@ ApplicationWindow {
                 spacing: 14
 
                 Text {
-                    text: root.pendingDeleteIsDir ? "Delete folder?" : "Delete file?"
+                    text: root.pendingDeleteItems.length === 1
+                          ? (root.pendingDeleteItems[0].is_dir ? "Delete folder?" : "Delete file?")
+                          : ("Delete " + root.pendingDeleteItems.length + " items?")
                     color: Theme.foreground
                     font.pixelSize: 16
                     font.weight: Font.DemiBold
@@ -2816,30 +3250,47 @@ ApplicationWindow {
                         id: delItemCol
                         anchors.fill: parent
                         anchors.margins: 8
-                        spacing: 2
-                        Text {
-                            text: root.pendingDeleteName
-                            color: Theme.foreground
-                            font.pixelSize: 13
-                            font.weight: Font.Medium
-                            elide: Text.ElideMiddle
-                            Layout.fillWidth: true
+                        spacing: 4
+                        Repeater {
+                            model: root.pendingDeleteItems.slice(0, 5)
+                            delegate: ColumnLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 1
+                                Text {
+                                    text: modelData.name
+                                    color: Theme.foreground
+                                    font.pixelSize: 13
+                                    font.weight: Font.Medium
+                                    elide: Text.ElideMiddle
+                                    Layout.fillWidth: true
+                                }
+                                Text {
+                                    visible: root.pendingDeleteItems.length === 1 && modelData.rel_path !== modelData.name
+                                    text: modelData.rel_path
+                                    color: Theme.muted
+                                    font.pixelSize: 11
+                                    elide: Text.ElideMiddle
+                                    Layout.fillWidth: true
+                                }
+                            }
                         }
                         Text {
-                            visible: root.pendingDeletePath !== root.pendingDeleteName
-                            text: root.pendingDeletePath
+                            visible: root.pendingDeleteItems.length > 5
+                            text: "+ " + (root.pendingDeleteItems.length - 5) + " more"
                             color: Theme.muted
-                            font.pixelSize: 11
-                            elide: Text.ElideMiddle
-                            Layout.fillWidth: true
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
                         }
                     }
                 }
 
                 Text {
-                    text: root.pendingDeleteIsDir
-                          ? "This will remove the folder and move any files inside to Trash across your synced devices."
-                          : "This will move the file to Trash across your synced devices. You can restore it from Trash."
+                    text: root.pendingDeleteItems.length === 1
+                          ? (root.pendingDeleteItems[0].is_dir
+                             ? "This will remove the folder and move any files inside to Trash across your synced devices."
+                             : "This will move the file to Trash across your synced devices. You can restore it from Trash.")
+                          : ("This will move these " + root.pendingDeleteItems.length + " items to Trash across your synced devices. You can restore files from Trash anytime.")
                     color: Theme.muted
                     font.pixelSize: 12
                     wrapMode: Text.Wrap
@@ -2851,15 +3302,11 @@ ApplicationWindow {
                     Layout.topMargin: 4
                     spacing: 10
                     Item { Layout.fillWidth: true }
-                    ActionBtn { text: "Cancel"; onClicked: root.pendingDeletePath = "" }
+                    ActionBtn { text: "Cancel"; onClicked: root.pendingDeleteItems = [] }
                     ActionBtn {
                         text: "Move to Trash"
                         dangerSolid: true
-                        onClicked: {
-                            const p = root.pendingDeletePath;
-                            root.pendingDeletePath = "";
-                            Daemon.deleteFile(p);
-                        }
+                        onClicked: deleteConfirmOverlay.confirmDelete()
                     }
                 }
             }
@@ -2867,7 +3314,7 @@ ApplicationWindow {
     }
 
     // === NATIVE THEME-MATCHED INCLUDE FOLDER MODAL ===
-    // Single-click selects a subfolder; double-click (or ›) opens inside it.
+    // Single-click or Up/Down selects a subfolder; double-click or Right (or ›) opens inside it.
     // The primary button ALWAYS names the exact target folder so parent-folder mistakes are impossible.
     Rectangle {
         id: folderPickerOverlay
@@ -2878,9 +3325,46 @@ ApplicationWindow {
         z: 62
         Keys.onEscapePressed: root.showFolderPicker = false
         Keys.onPressed: function(ev) {
-            if (ev.key === Qt.Key_Backspace && !(activeFocusItem instanceof TextInput)) {
+            const typingFilter = activeFocusItem instanceof TextInput;
+            const list = root.filteredPickerSubdirs || [];
+            if (ev.key === Qt.Key_Down) {
+                if (list.length > 0) {
+                    if (typingFilter) folderPickerOverlay.forceActiveFocus();
+                    let cur = -1;
+                    for (let i = 0; i < list.length; i++) {
+                        if (list[i].path === root.pickerSelectedPath) { cur = i; break; }
+                    }
+                    const next = Math.min(list.length - 1, cur + 1);
+                    root.pickerSelectedPath = list[next].path;
+                    pickerListView.positionViewAtIndex(next, ListView.Contain);
+                }
+                ev.accepted = true;
+            } else if (ev.key === Qt.Key_Up && !typingFilter) {
+                if (list.length > 0) {
+                    let cur = list.length;
+                    for (let i = 0; i < list.length; i++) {
+                        if (list[i].path === root.pickerSelectedPath) { cur = i; break; }
+                    }
+                    const prev = Math.max(0, cur - 1);
+                    root.pickerSelectedPath = list[prev].path;
+                    pickerListView.positionViewAtIndex(prev, ListView.Contain);
+                }
+                ev.accepted = true;
+            } else if (ev.key === Qt.Key_Right && !typingFilter) {
+                if (root.pickerSelectedPath.length > 0) {
+                    root.navigatePicker(root.pickerSelectedPath);
+                }
+                ev.accepted = true;
+            } else if ((ev.key === Qt.Key_Backspace || ev.key === Qt.Key_Left) && !typingFilter) {
                 const up = Daemon.parentDir(root.pickerDir);
                 if (up && up !== root.pickerDir) root.navigatePicker(up);
+                ev.accepted = true;
+            } else if ((ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter) && !typingFilter) {
+                if (root.pickerTargetPath.length > 0) {
+                    const chosen = root.pickerTargetPath;
+                    root.showFolderPicker = false;
+                    Daemon.importFolderPath(chosen);
+                }
                 ev.accepted = true;
             }
         }
@@ -2912,7 +3396,7 @@ ApplicationWindow {
                             font.weight: Font.DemiBold
                         }
                         Text {
-                            text: "Click a folder to select it, or double-click to open inside it."
+                            text: "Click or ↑↓ to select · Double-click or → to open inside · Enter to include."
                             color: Theme.muted
                             font.pixelSize: 12
                             elide: Text.ElideRight

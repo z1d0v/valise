@@ -92,6 +92,11 @@ struct DeleteFileReq {
 }
 
 #[derive(Deserialize)]
+struct DeleteBatchReq {
+    rel_paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct RenameFileReq {
     rel_path: String,
     new_name: String,
@@ -100,6 +105,12 @@ struct RenameFileReq {
 #[derive(Deserialize)]
 struct MoveFileReq {
     rel_path: String,
+    target_dir: String,
+}
+
+#[derive(Deserialize)]
+struct MoveBatchReq {
+    rel_paths: Vec<String>,
     target_dir: String,
 }
 
@@ -252,10 +263,16 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
         // === Unified Drive File Browser Endpoints ===
         ("GET", "/api/files") => {
             let root = daemon.primary_vault_root();
-            let rel_dir = query.get("path").map(String::as_str).unwrap_or("");
-            let q = query.get("q").map(String::as_str);
-            match list_drive_dir(&root, rel_dir, q) {
-                Ok(entries) => {
+            let rel_dir = query.get("path").cloned().unwrap_or_default();
+            let q = query.get("q").cloned();
+            let root_clone = root.clone();
+            let rel_clone = rel_dir.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                list_drive_dir(&root_clone, &rel_clone, q.as_deref())
+            })
+            .await;
+            match res {
+                Ok(Ok(entries)) => {
                     send_json(
                         &mut stream,
                         200,
@@ -267,7 +284,8 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                     )
                     .await?
                 }
-                Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+                Ok(Err(e)) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+                Err(e) => send_json(&mut stream, 500, json!({ "error": e.to_string() })).await?,
             }
         }
         ("POST", "/api/files/mkdir") => match serde_json::from_slice::<MkdirReq>(body) {
@@ -339,6 +357,39 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
             }
             Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
         },
+        ("POST", "/api/files/delete-batch") => match serde_json::from_slice::<DeleteBatchReq>(body) {
+            Ok(req) => {
+                let root = daemon.primary_vault_root();
+                let mut deleted = 0usize;
+                let mut first_err: Option<String> = None;
+                for rel in &req.rel_paths {
+                    let trimmed = rel.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match delete_drive_item(&root, trimmed) {
+                        Ok(()) => deleted += 1,
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+                if deleted > 0 {
+                    let d = daemon.clone();
+                    tokio::task::spawn_blocking(move || {
+                        d.rescan_all_folders();
+                        d.trigger_mesh_relay();
+                    });
+                    send_json(&mut stream, 200, json!({ "ok": true, "deleted": deleted })).await?
+                } else {
+                    let msg = first_err.unwrap_or_else(|| "No items selected".into());
+                    send_json(&mut stream, 400, json!({ "error": msg })).await?
+                }
+            }
+            Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+        },
         ("GET", "/api/files/dirs") => {
             let root = daemon.primary_vault_root();
             match list_all_drive_dirs(&root) {
@@ -365,11 +416,47 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                 let root = daemon.primary_vault_root();
                 match move_drive_item(&root, &req.rel_path, &req.target_dir) {
                     Ok(new_rel) => {
-                        daemon.rescan_all_folders();
-                        daemon.trigger_mesh_relay();
+                        let d = daemon.clone();
+                        tokio::task::spawn_blocking(move || {
+                            d.rescan_all_folders();
+                            d.trigger_mesh_relay();
+                        });
                         send_json(&mut stream, 200, json!({ "ok": true, "rel_path": new_rel })).await?
                     }
                     Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+                }
+            }
+            Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+        },
+        ("POST", "/api/files/move-batch") => match serde_json::from_slice::<MoveBatchReq>(body) {
+            Ok(req) => {
+                let root = daemon.primary_vault_root();
+                let mut moved = 0usize;
+                let mut first_err: Option<String> = None;
+                for rel in &req.rel_paths {
+                    let trimmed = rel.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match move_drive_item(&root, trimmed, &req.target_dir) {
+                        Ok(_) => moved += 1,
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+                if moved > 0 {
+                    let d = daemon.clone();
+                    tokio::task::spawn_blocking(move || {
+                        d.rescan_all_folders();
+                        d.trigger_mesh_relay();
+                    });
+                    send_json(&mut stream, 200, json!({ "ok": true, "moved": moved })).await?
+                } else {
+                    let msg = first_err.unwrap_or_else(|| "No items moved".into());
+                    send_json(&mut stream, 400, json!({ "error": msg })).await?
                 }
             }
             Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
