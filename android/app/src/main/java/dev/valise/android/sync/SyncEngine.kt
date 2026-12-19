@@ -947,6 +947,14 @@ class SyncEngine(
         val startedMs = System.currentTimeMillis()
 
         for (folder in shared) {
+            onProgress(
+                TransferProgress(
+                    active = true,
+                    phase = "syncing",
+                    peerName = peerName,
+                    currentFile = "Syncing catalog…"
+                )
+            )
             // 1. Receive lightweight catalog metadata in bounded batches (chunks omitted)
             val remoteEntries = mutableListOf<FileRecord>()
             while (true) {
@@ -990,71 +998,73 @@ class SyncEngine(
                 return store.isPathPinned(relPath) || isLocalPresent(localRec)
             }
 
-            for (remote in remoteEntries) {
-                val local = localMap[remote.relPath]
+            store.runInTransaction {
+                for (remote in remoteEntries) {
+                    val local = localMap[remote.relPath]
 
-                // Directories take 0 bytes — always track in encrypted catalog regardless of selectiveCatalogOnly!
-                if (remote.isDirEntry() && !remote.deleted) {
-                    val shouldApply = when {
-                        local == null -> true
-                        local.deleted -> compareVv(local.version, remote.version) != VvOrdering.LOCAL_DOMINATES
-                        else -> {
-                            val merged = mergeVv(local.version, remote.version)
-                            if (merged != local.version) store.upsertFile(folder.folderId, local.copy(version = merged))
-                            if (!opaqueBlobMode) safeResolve(root, remote.relPath).mkdirs()
-                            false
-                        }
-                    }
-                    if (shouldApply) {
-                        if (!opaqueBlobMode) safeResolve(root, remote.relPath).mkdirs()
-                        val merged = if (local != null) mergeVv(local.version, remote.version) else remote.version
-                        store.upsertFile(folder.folderId, remote.copy(version = merged))
-                    }
-                    continue
-                }
-
-                val wantBytes = shouldDownloadBytes(remote.relPath, local)
-
-                if (local == null) {
-                    if (remote.deleted) {
-                        store.upsertFile(folder.folderId, remote)
-                    } else if (wantBytes) {
-                        toPull.add(Triple(remote, null, false))
-                    } else {
-                        store.upsertFile(folder.folderId, remote)
-                    }
-                } else if (local.deleted == remote.deleted && local.fileHash == remote.fileHash) {
-                    val merged = mergeVv(local.version, remote.version)
-                    if (merged != local.version) store.upsertFile(folder.folderId, local.copy(version = merged))
-                    if (!remote.deleted && wantBytes && !isLocalPresent(local)) {
-                        toPull.add(Triple(remote, local, false))
-                    }
-                } else {
-                    when (compareVv(local.version, remote.version)) {
-                        VvOrdering.EQUAL, VvOrdering.LOCAL_DOMINATES -> {}
-                        VvOrdering.REMOTE_DOMINATES -> {
-                            if (remote.deleted) {
-                                toDelete.add(remote)
-                            } else if (wantBytes) {
-                                toPull.add(Triple(remote, local, false))
-                            } else {
-                                store.upsertFile(folder.folderId, remote)
+                    // Directories take 0 bytes — always track in encrypted catalog regardless of selectiveCatalogOnly!
+                    if (remote.isDirEntry() && !remote.deleted) {
+                        val shouldApply = when {
+                            local == null -> true
+                            local.deleted -> compareVv(local.version, remote.version) != VvOrdering.LOCAL_DOMINATES
+                            else -> {
+                                val merged = mergeVv(local.version, remote.version)
+                                if (merged != local.version) store.upsertFile(folder.folderId, local.copy(version = merged))
+                                if (!opaqueBlobMode) safeResolve(root, remote.relPath).mkdirs()
+                                false
                             }
                         }
-                        VvOrdering.CONCURRENT -> {
-                            if (local.deleted && !remote.deleted) {
-                                if (wantBytes) {
+                        if (shouldApply) {
+                            if (!opaqueBlobMode) safeResolve(root, remote.relPath).mkdirs()
+                            val merged = if (local != null) mergeVv(local.version, remote.version) else remote.version
+                            store.upsertFile(folder.folderId, remote.copy(version = merged))
+                        }
+                        continue
+                    }
+
+                    val wantBytes = shouldDownloadBytes(remote.relPath, local)
+
+                    if (local == null) {
+                        if (remote.deleted) {
+                            store.upsertFile(folder.folderId, remote)
+                        } else if (wantBytes) {
+                            toPull.add(Triple(remote, null, false))
+                        } else {
+                            store.upsertFile(folder.folderId, remote)
+                        }
+                    } else if (local.deleted == remote.deleted && local.fileHash == remote.fileHash) {
+                        val merged = mergeVv(local.version, remote.version)
+                        if (merged != local.version) store.upsertFile(folder.folderId, local.copy(version = merged))
+                        if (!remote.deleted && wantBytes && !isLocalPresent(local)) {
+                            toPull.add(Triple(remote, local, false))
+                        }
+                    } else {
+                        when (compareVv(local.version, remote.version)) {
+                            VvOrdering.EQUAL, VvOrdering.LOCAL_DOMINATES -> {}
+                            VvOrdering.REMOTE_DOMINATES -> {
+                                if (remote.deleted) {
+                                    toDelete.add(remote)
+                                } else if (wantBytes) {
                                     toPull.add(Triple(remote, local, false))
                                 } else {
                                     store.upsertFile(folder.folderId, remote)
                                 }
-                            } else if (!local.deleted && remote.deleted) {
-                                val nextV = incrementVv(mergeVv(local.version, remote.version), identity.deviceId)
-                                store.upsertFile(folder.folderId, local.copy(version = nextV, modifiedBy = identity.deviceId))
-                            } else if (wantBytes) {
-                                toPull.add(Triple(remote, local, true))
-                            } else {
-                                store.upsertFile(folder.folderId, remote)
+                            }
+                            VvOrdering.CONCURRENT -> {
+                                if (local.deleted && !remote.deleted) {
+                                    if (wantBytes) {
+                                        toPull.add(Triple(remote, local, false))
+                                    } else {
+                                        store.upsertFile(folder.folderId, remote)
+                                    }
+                                } else if (!local.deleted && remote.deleted) {
+                                    val nextV = incrementVv(mergeVv(local.version, remote.version), identity.deviceId)
+                                    store.upsertFile(folder.folderId, local.copy(version = nextV, modifiedBy = identity.deviceId))
+                                } else if (wantBytes) {
+                                    toPull.add(Triple(remote, local, true))
+                                } else {
+                                    store.upsertFile(folder.folderId, remote)
+                                }
                             }
                         }
                     }
@@ -1168,18 +1178,22 @@ class SyncEngine(
             sendCtrl(enc, mapOf("type" to "request_blocks", "folder_id" to folder.folderId, "hashes" to emptyList<String>()))
             recvCtrl(enc)
 
-            for (del in toDelete.sortedByDescending { it.relPath.length }) {
-                if (!opaqueBlobMode) {
-                    val target = safeResolve(root, del.relPath)
-                    if (del.isDirEntry() || target.isDirectory) {
-                        target.delete()
-                    } else {
-                        moveToTrash(root, del.relPath)
+            if (toDelete.isNotEmpty()) {
+                store.runInTransaction {
+                    for (del in toDelete.sortedByDescending { it.relPath.length }) {
+                        if (!opaqueBlobMode) {
+                            val target = safeResolve(root, del.relPath)
+                            if (del.isDirEntry() || target.isDirectory) {
+                                target.delete()
+                            } else {
+                                moveToTrash(root, del.relPath)
+                            }
+                        }
+                        store.upsertFile(folder.folderId, del)
+                        deleted++
+                        store.logEvent("delete", "Removed ${del.relPath}")
                     }
                 }
-                store.upsertFile(folder.folderId, del)
-                deleted++
-                store.logEvent("delete", "Removed ${del.relPath}")
             }
 
             for ((remote, local, isConflict) in resolvedPull) {

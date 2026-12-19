@@ -124,6 +124,8 @@ interface VaultStoreApi {
 
     fun logEvent(kind: String, message: String)
     fun listEvents(): List<SyncEventRecord>
+
+    fun <T> runInTransaction(block: () -> T): T = block()
 }
 
 private data class VaultSnapshot(

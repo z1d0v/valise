@@ -91,7 +91,8 @@ void DaemonClient::refresh() {
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
-            if (!m_triedAutoStart) {
+            ++m_failedPolls;
+            if (!m_triedAutoStart && m_failedPolls >= 3) {
                 m_triedAutoStart = true;
                 startLocalDaemon();
             }
@@ -101,6 +102,7 @@ void DaemonClient::refresh() {
             }
             return;
         }
+        m_failedPolls = 0;
         const auto doc = QJsonDocument::fromJson(reply->readAll());
         if (!doc.isObject()) return;
         const auto obj = doc.object();
@@ -153,6 +155,10 @@ void DaemonClient::refresh() {
         const bool wasSyncing = m_progress.value(QStringLiteral("active")).toBool();
         m_progress = obj.value(QStringLiteral("progress")).toObject().toVariantMap();
         const bool nowSyncing = m_progress.value(QStringLiteral("active")).toBool();
+        const int targetInterval = nowSyncing ? 450 : 1500;
+        if (m_pollTimer.interval() != targetInterval) {
+            m_pollTimer.setInterval(targetInterval);
+        }
         m_wifiDirect = obj.value(QStringLiteral("wifi_direct")).toObject().toVariantMap();
         emit stateChanged();
 
@@ -295,9 +301,11 @@ void DaemonClient::pickAndImportFiles() {
             postJson(QStringLiteral("/api/files/import"),
                      {{QStringLiteral("target_dir"), m_currentPath},
                       {QStringLiteral("source_paths"), files}},
-                     QStringLiteral("Added ") + QString::number(files.size()) +
-                         (files.size() == 1 ? QStringLiteral(" file") : QStringLiteral(" files")),
+                     QStringLiteral("Including ") + QString::number(files.size()) +
+                         (files.size() == 1 ? QStringLiteral(" file…") : QStringLiteral(" files…")),
                      true);
+            QTimer::singleShot(150, this, [this]() { refresh(); refreshFiles(); });
+            QTimer::singleShot(500, this, [this]() { refresh(); refreshFiles(); });
         });
 }
 
@@ -305,18 +313,101 @@ void DaemonClient::pickAndImportFolder() {
     m_picker.openFolders(
         QStringLiteral("Include Folder in Valise"),
         QDir::homePath(),
-        true,
+        false,
         [this](const QStringList &dirs) {
             if (dirs.isEmpty()) return;
-            const QString hint = dirs.size() == 1
-                ? (QStringLiteral("Included folder ") + QFileInfo(dirs.first()).fileName())
-                : (QStringLiteral("Included ") + QString::number(dirs.size()) + QStringLiteral(" folders"));
-            postJson(QStringLiteral("/api/files/import"),
-                     {{QStringLiteral("target_dir"), m_currentPath},
-                      {QStringLiteral("source_paths"), dirs}},
-                     hint,
-                     true);
+            importFolderPath(dirs.first());
         });
+}
+
+void DaemonClient::importFolderPath(const QString &dirPath) {
+    QString clean = dirPath.trimmed();
+    while (clean.size() > 1 && clean.endsWith(QLatin1Char('/'))) {
+        clean.chop(1);
+    }
+    if (clean.isEmpty() || !QFileInfo(clean).isDir()) {
+        setToast(QStringLiteral("Selected folder not found"));
+        return;
+    }
+    const QString name = QFileInfo(clean).fileName();
+    postJson(QStringLiteral("/api/files/import"),
+             {{QStringLiteral("target_dir"), m_currentPath},
+              {QStringLiteral("source_paths"), QStringList{clean}}},
+             QStringLiteral("Including ") + (name.isEmpty() ? clean : name) + QStringLiteral("…"),
+             true);
+    // Poll promptly so fast Btrfs CoW reflink imports appear immediately
+    QTimer::singleShot(150, this, [this]() { refresh(); refreshFiles(); });
+    QTimer::singleShot(500, this, [this]() { refresh(); refreshFiles(); });
+}
+
+QVariantList DaemonClient::listLocalPlaces() const {
+    QVariantList out;
+    auto addIfExists = [&out](const QString &label, const QString &path) {
+        if (!path.isEmpty() && QFileInfo(path).isDir()) {
+            QVariantMap m;
+            m.insert(QStringLiteral("label"), label);
+            m.insert(QStringLiteral("path"), path);
+            out.append(m);
+        }
+    };
+    const QString home = QDir::homePath();
+    addIfExists(QStringLiteral("Home"), home);
+    addIfExists(QStringLiteral("Desktop"), QStandardPaths::writableLocation(QStandardPaths::DesktopLocation));
+    addIfExists(QStringLiteral("Documents"), QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
+    addIfExists(QStringLiteral("Downloads"), QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+    addIfExists(QStringLiteral("Pictures"), QStandardPaths::writableLocation(QStandardPaths::PicturesLocation));
+    addIfExists(QStringLiteral("Music"), QStandardPaths::writableLocation(QStandardPaths::MusicLocation));
+    addIfExists(QStringLiteral("Videos"), QStandardPaths::writableLocation(QStandardPaths::MoviesLocation));
+
+    // Include mounted removable/NAS drives if present
+    const QString user = QFileInfo(home).fileName();
+    for (const QString &mountBase : {QStringLiteral("/run/media/") + user, QStringLiteral("/mnt")}) {
+        QDir md(mountBase);
+        if (!md.exists()) continue;
+        for (const QFileInfo &fi : md.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+            addIfExists(fi.fileName(), fi.absoluteFilePath());
+        }
+    }
+    return out;
+}
+
+QVariantList DaemonClient::listLocalSubdirs(const QString &dirPath, bool showHidden) const {
+    QVariantList out;
+    QDir dir(dirPath.isEmpty() ? QDir::homePath() : dirPath);
+    if (!dir.exists()) return out;
+    QDir::Filters filters = QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable;
+    if (showHidden) filters |= QDir::Hidden;
+    const QFileInfoList entries = dir.entryInfoList(filters, QDir::Name | QDir::IgnoreCase);
+    const QString vaultClean = m_vaultRoot;
+    for (const QFileInfo &fi : entries) {
+        const QString abs = fi.absoluteFilePath();
+        // Skip Valise's own vault root to prevent importing vault into itself
+        if (!vaultClean.isEmpty() && abs == vaultClean) continue;
+        QDir child(abs);
+        const bool hasSub = !child.entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty();
+        QVariantMap m;
+        m.insert(QStringLiteral("name"), fi.fileName());
+        m.insert(QStringLiteral("path"), abs);
+        m.insert(QStringLiteral("has_subdirs"), hasSub);
+        out.append(m);
+    }
+    return out;
+}
+
+QString DaemonClient::parentDir(const QString &dirPath) const {
+    QDir d(dirPath);
+    if (!d.cdUp()) return dirPath;
+    return d.absolutePath();
+}
+
+QString DaemonClient::dirBaseName(const QString &dirPath) const {
+    if (dirPath == QStringLiteral("/")) return QStringLiteral("/");
+    const QString name = QFileInfo(dirPath).fileName();
+    return name.isEmpty() ? dirPath : name;
+}
+
+QString DaemonClient::homePath() const {
+    return QDir::homePath();
 }
 
 void DaemonClient::importUrls(const QVariantList &urls) {

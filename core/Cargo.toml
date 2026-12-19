@@ -1,6 +1,6 @@
 [package]
 name = "valise"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2021"
 description = "Valise — Private, local-first LAN & Wi-Fi Direct encrypted pocket vault"
 

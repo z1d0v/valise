@@ -1141,6 +1141,17 @@ pub async fn handle_incoming_session_with_progress(
     shared.sort_by(|a, b| a.folder_id.cmp(&b.folder_id));
 
     let res = async {
+        set_progress(
+            &progress,
+            TransferProgress {
+                active: true,
+                phase: "syncing".into(),
+                peer_name: peer.device_name.clone(),
+                folder_id: String::new(),
+                current_file: format!("Syncing with {}", peer.device_name),
+                ..Default::default()
+            },
+        );
         let (pushed, bytes_sent) = run_push_phase(
             &mut enc,
             db,
@@ -1274,6 +1285,17 @@ pub async fn sync_with_peer_progress(
     }
 
     let res = async {
+        set_progress(
+            &progress,
+            TransferProgress {
+                active: true,
+                phase: "syncing".into(),
+                peer_name: peer.device_name.clone(),
+                folder_id: String::new(),
+                current_file: format!("Syncing with {}", peer.device_name),
+                ..Default::default()
+            },
+        );
         let (pulled, deleted, conflicts, bytes_received, resumed) = run_pull_phase(
             &mut enc,
             db,

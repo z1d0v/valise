@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use crate::api::run_api_server;
 use crate::crypto::DeviceIdentity;
 use crate::mdns::{run_mdns_service, DiscoveredPeer, LocalAdvertiseInfo};
-use crate::scanner::scan_folder;
+use crate::scanner::{scan_folder, scan_folder_with_progress};
 use crate::state::{now_ms, StateDb, TrustedPeer};
 use crate::sync::{
     handle_incoming_session_with_progress, new_progress_handle, sync_with_peer_progress,
@@ -214,8 +214,7 @@ impl DaemonHandle {
             .unwrap_or_default();
         pending_paths.sort();
 
-        let actively_syncing =
-            self.syncing_active.load(Ordering::SeqCst) || self.current_progress().active;
+        let actively_syncing = self.current_progress().active;
         let state = if actively_syncing {
             "syncing"
         } else if local_rev > 0 && synced_peers < total_peers {
@@ -363,9 +362,18 @@ impl DaemonHandle {
     }
 
     pub fn rescan_all_folders(&self) {
+        self.rescan_all_folders_with_progress(false);
+    }
+
+    pub fn rescan_all_folders_with_progress(&self, report_progress: bool) {
+        let prog = if report_progress {
+            Some(self.progress.clone())
+        } else {
+            None
+        };
         if let Ok(folders) = self.db.list_folders() {
             for f in folders.into_iter().filter(|f| f.enabled) {
-                match scan_folder(&self.db, &f, &self.identity.device_id) {
+                match scan_folder_with_progress(&self.db, &f, &self.identity.device_id, &prog) {
                     Ok(stats) => {
                         if stats.added_or_updated > 0 || stats.deleted > 0 {
                             self.note_local_changes(&stats.changed_paths, stats.deleted > 0);

@@ -17,6 +17,7 @@ ApplicationWindow {
     readonly property int pageMargin: compactRail ? 16 : 28
     readonly property color amberColor: Theme.isDark ? "#E59A38" : "#C87414"
     readonly property bool anyModalOpen: showSettingsModal
+                                         || showFolderPicker
                                          || previewImageRel.length > 0
                                          || pendingDeletePath.length > 0
                                          || renamingRelPath.length > 0
@@ -45,6 +46,61 @@ ApplicationWindow {
     property string movingName: ""
     property bool movingIsDir: false
     property bool confirmEmptyTrash: false
+
+    // Native theme-matched Folder Picker modal state (100% unambiguous subfolder selection!)
+    property bool showFolderPicker: false
+    property string pickerDir: ""
+    property string pickerSelectedPath: ""
+    property string pickerFilter: ""
+    property bool pickerShowHidden: false
+    property var pickerPlaces: []
+    property var pickerSubdirs: []
+
+    function prettyLocalPath(p) {
+        if (!p) return "";
+        const home = Daemon.homePath();
+        if (home && p === home) return "~";
+        if (home && p.indexOf(home + "/") === 0) return "~" + p.slice(home.length);
+        return p;
+    }
+
+    function pickerTargetPath() {
+        return root.pickerSelectedPath.length > 0 ? root.pickerSelectedPath : root.pickerDir;
+    }
+
+    function navigatePicker(dirPath) {
+        if (!dirPath) return;
+        root.pickerDir = dirPath;
+        root.pickerSelectedPath = "";
+        root.pickerFilter = "";
+        root.pickerSubdirs = Daemon.listLocalSubdirs(dirPath, root.pickerShowHidden);
+    }
+
+    function openFolderPicker() {
+        root.pickerPlaces = Daemon.listLocalPlaces();
+        const startDir = root.pickerDir.length > 0 ? root.pickerDir : Daemon.homePath();
+        root.navigatePicker(startDir);
+        root.showFolderPicker = true;
+    }
+
+    readonly property var filteredPickerSubdirs: {
+        const list = root.pickerSubdirs || [];
+        const q = root.pickerFilter.trim().toLowerCase();
+        if (!q) return list;
+        let out = [];
+        for (let i = 0; i < list.length; i++) {
+            if (String(list[i].name || "").toLowerCase().indexOf(q) >= 0) out.push(list[i]);
+        }
+        return out;
+    }
+
+    function activityVerb(phase) {
+        if (phase === "importing") return "Copying";
+        if (phase === "indexing") return "Indexing";
+        if (phase === "pulling") return "Receiving";
+        if (phase === "pushing") return "Sending";
+        return "Syncing";
+    }
 
     readonly property var sortedFileEntries: {
         const list = Daemon.fileEntries ? Daemon.fileEntries.slice() : [];
@@ -482,9 +538,17 @@ ApplicationWindow {
                             text: !Daemon.connected
                                   ? "Starting daemon…"
                                   : sidebarFooter.isSyncing
-                                    ? (Number(Daemon.progress.speed_bps || 0) > 0
-                                       ? ("Syncing · " + Daemon.formatBytes(Daemon.progress.speed_bps) + "/s")
-                                       : "Syncing…")
+                                    ? (function() {
+                                        const ph = String(Daemon.progress.phase || "syncing");
+                                        const verb = root.activityVerb(ph);
+                                        const spd = Number(Daemon.progress.speed_bps || 0);
+                                        const fd = Number(Daemon.progress.files_done || 0);
+                                        const ft = Number(Daemon.progress.files_total || 0);
+                                        if ((ph === "importing" || ph === "indexing") && ft > 0) {
+                                            return verb + " " + fd + "/" + ft + "…";
+                                        }
+                                        return spd > 0 ? (verb + " · " + Daemon.formatBytes(spd) + "/s") : (verb + "…");
+                                    })()
                                     : sidebarFooter.isPending
                                       ? ("Pending (" + sidebarFooter.syncedCount + "/" + sidebarFooter.totalCount + ")")
                                       : sidebarFooter.isSynced
@@ -811,7 +875,7 @@ ApplicationWindow {
                             ActionBtn {
                                 visible: !mainStack.stackToolbar
                                 text: "+ Folder"
-                                onClicked: Daemon.pickAndImportFolder()
+                                onClicked: root.openFolderPicker()
                             }
 
                             ActionBtn {
@@ -870,13 +934,80 @@ ApplicationWindow {
 
                             ActionBtn {
                                 text: "+ Folder"
-                                onClicked: Daemon.pickAndImportFolder()
+                                onClicked: root.openFolderPicker()
                             }
 
                             ActionBtn {
                                 text: "+ Files"
                                 primary: true
                                 onClicked: Daemon.pickAndImportFiles()
+                            }
+                        }
+                    }
+                }
+
+                // Slim Live Activity Banner (Copying / Indexing / Syncing — only visible when active!)
+                Rectangle {
+                    visible: !!Daemon.progress.active
+                    Layout.fillWidth: true
+                    height: 36
+                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.08)
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
+                    }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: root.pageMargin
+                        anchors.rightMargin: root.pageMargin
+                        spacing: 10
+
+                        Rectangle {
+                            width: 7
+                            height: 7
+                            radius: 4
+                            color: Theme.accent
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            elide: Text.ElideMiddle
+                            color: Theme.foreground
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                            text: {
+                                const ph = String(Daemon.progress.phase || "syncing");
+                                const verb = root.activityVerb(ph);
+                                const file = String(Daemon.progress.current_file || "");
+                                const peer = String(Daemon.progress.peer_name || "");
+                                if ((ph === "importing" || ph === "indexing") && file.length > 0) {
+                                    return verb + " " + file;
+                                }
+                                if (peer.length > 0 && file.length > 0 && file.indexOf(peer) < 0) {
+                                    return verb + " with " + peer + " · " + file;
+                                }
+                                if (peer.length > 0) return verb + " with " + peer + "…";
+                                return file.length > 0 ? (verb + " " + file) : (verb + "…");
+                            }
+                        }
+
+                        Text {
+                            color: Theme.accent
+                            font.pixelSize: 12
+                            font.family: "monospace"
+                            text: {
+                                const fd = Number(Daemon.progress.files_done || 0);
+                                const ft = Number(Daemon.progress.files_total || 0);
+                                const bd = Number(Daemon.progress.bytes_done || 0);
+                                const bt = Number(Daemon.progress.bytes_total || 0);
+                                const spd = Number(Daemon.progress.speed_bps || 0);
+                                let parts = [];
+                                if (ft > 0) parts.push(fd + " / " + ft);
+                                if (bt > 0) parts.push(Daemon.formatBytes(bd) + " / " + Daemon.formatBytes(bt));
+                                if (spd > 0) parts.push(Daemon.formatBytes(spd) + "/s");
+                                return parts.join(" · ");
                             }
                         }
                     }
@@ -2414,7 +2545,7 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         Text { text: "Encryption"; color: Theme.muted; font.pixelSize: 12 }
                                         Item { Layout.fillWidth: true }
-                                        Text { text: "Noise v2 · ECDSA P-256 · AES-256-GCM"; color: Theme.foreground; font.family: "monospace"; font.pixelSize: 11 }
+                                        Text { text: "Protocol v3 · ECDSA P-256 · AES-256-GCM"; color: Theme.foreground; font.family: "monospace"; font.pixelSize: 11 }
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true
@@ -2740,6 +2871,354 @@ ApplicationWindow {
                             const p = root.pendingDeletePath;
                             root.pendingDeletePath = "";
                             Daemon.deleteFile(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // === NATIVE THEME-MATCHED INCLUDE FOLDER MODAL ===
+    // Single-click selects a subfolder; double-click (or ›) opens inside it.
+    // The primary button ALWAYS names the exact target folder so parent-folder mistakes are impossible.
+    Rectangle {
+        id: folderPickerOverlay
+        visible: root.showFolderPicker
+        anchors.fill: parent
+        color: Qt.rgba(0, 0, 0, 0.62)
+        focus: visible
+        z: 62
+        Keys.onEscapePressed: root.showFolderPicker = false
+        Keys.onPressed: function(ev) {
+            if (ev.key === Qt.Key_Backspace && !(activeFocusItem instanceof TextInput)) {
+                const up = Daemon.parentDir(root.pickerDir);
+                if (up && up !== root.pickerDir) root.navigatePicker(up);
+                ev.accepted = true;
+            }
+        }
+        MouseArea { anchors.fill: parent; onClicked: root.showFolderPicker = false }
+
+        CleanCard {
+            anchors.centerIn: parent
+            width: Math.min(700, root.width - 48)
+            height: Math.min(520, root.height - 56)
+            border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.42)
+            MouseArea { anchors.fill: parent; onClicked: {} }
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 18
+                spacing: 12
+
+                // Title & current path header
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Text {
+                            text: "Include Folder in Valise"
+                            color: Theme.foreground
+                            font.pixelSize: 16
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            text: "Click a folder to select it, or double-click to open inside it."
+                            color: Theme.muted
+                            font.pixelSize: 12
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                    }
+                    ActionBtn {
+                        subtle: true
+                        text: "✕"
+                        implicitWidth: 32
+                        onClicked: root.showFolderPicker = false
+                    }
+                }
+
+                // Navigation & live filter bar
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    ActionBtn {
+                        subtle: true
+                        text: "↑ Up"
+                        enabled: root.pickerDir !== "/" && Daemon.parentDir(root.pickerDir) !== root.pickerDir
+                        onClicked: root.navigatePicker(Daemon.parentDir(root.pickerDir))
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 32
+                        radius: 8
+                        color: Theme.background
+                        border.width: 1
+                        border.color: Theme.border
+                        Text {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            verticalAlignment: Text.AlignVCenter
+                            text: root.prettyLocalPath(root.pickerDir)
+                            color: Theme.foreground
+                            font.pixelSize: 12
+                            font.family: "monospace"
+                            elide: Text.ElideMiddle
+                        }
+                    }
+
+                    TextField {
+                        id: pickerFilterInput
+                        Layout.preferredWidth: 160
+                        implicitHeight: 32
+                        placeholderText: "Filter…"
+                        text: root.pickerFilter
+                        onTextChanged: root.pickerFilter = text
+                        Keys.onEscapePressed: {
+                            if (text.length > 0) text = "";
+                            else root.showFolderPicker = false;
+                        }
+                        color: Theme.foreground
+                        placeholderTextColor: Theme.muted
+                        font.pixelSize: 12
+                        leftPadding: 10
+                        rightPadding: 10
+                        background: Rectangle {
+                            radius: 8
+                            color: Theme.background
+                            border.width: 1
+                            border.color: parent.activeFocus ? Theme.accent : Theme.border
+                        }
+                    }
+
+                    ActionBtn {
+                        subtle: true
+                        text: root.pickerShowHidden ? "Hidden: On" : "Hidden"
+                        onClicked: {
+                            root.pickerShowHidden = !root.pickerShowHidden;
+                            root.pickerSubdirs = Daemon.listLocalSubdirs(root.pickerDir, root.pickerShowHidden);
+                        }
+                    }
+                }
+
+                // Split pane: Quick Places rail + Subfolders list
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 12
+
+                    // Quick Places
+                    Rectangle {
+                        Layout.preferredWidth: 154
+                        Layout.fillHeight: true
+                        radius: 10
+                        color: Theme.background
+                        border.width: 1
+                        border.color: Theme.border
+                        clip: true
+
+                        ListView {
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            spacing: 2
+                            model: root.pickerPlaces
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property bool activePlace: root.pickerDir === modelData.path
+                                width: ListView.view.width
+                                height: 32
+                                radius: 7
+                                color: activePlace
+                                       ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
+                                       : (plMa.containsMouse ? Theme.surfaceAlt : "transparent")
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 8
+                                    spacing: 7
+                                    Text {
+                                        text: "▣"
+                                        color: activePlace ? Theme.accent : Theme.muted
+                                        font.pixelSize: 12
+                                    }
+                                    Text {
+                                        text: modelData.label
+                                        color: activePlace ? Theme.foreground : Theme.muted
+                                        font.pixelSize: 12
+                                        font.weight: activePlace ? Font.DemiBold : Font.Normal
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                }
+                                MouseArea {
+                                    id: plMa
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.navigatePicker(modelData.path)
+                                }
+                            }
+                        }
+                    }
+
+                    // Subfolder browser
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        radius: 10
+                        color: Theme.background
+                        border.width: 1
+                        border.color: Theme.border
+                        clip: true
+
+                        ListView {
+                            id: pickerListView
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            spacing: 2
+                            model: root.filteredPickerSubdirs
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property bool isSel: root.pickerSelectedPath === modelData.path
+                                width: ListView.view.width
+                                height: 38
+                                radius: 8
+                                color: isSel
+                                       ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.18)
+                                       : (dirMa.containsMouse ? Theme.surfaceAlt : "transparent")
+                                border.width: isSel ? 1 : 0
+                                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.55)
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 8
+                                    spacing: 9
+
+                                    Text {
+                                        text: isSel ? "✓" : "▣"
+                                        color: Theme.accent
+                                        font.pixelSize: 13
+                                        font.weight: isSel ? Font.Bold : Font.Normal
+                                    }
+
+                                    Text {
+                                        text: modelData.name
+                                        color: Theme.foreground
+                                        font.pixelSize: 13
+                                        font.weight: isSel ? Font.DemiBold : Font.Normal
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+
+                                    // Explicit open-folder chevron button (always enters folder cleanly)
+                                    Rectangle {
+                                        visible: !!modelData.has_subdirs
+                                        width: 26
+                                        height: 26
+                                        radius: 6
+                                        color: openSubMa.containsMouse ? Theme.surface : "transparent"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "›"
+                                            color: openSubMa.containsMouse ? Theme.foreground : Theme.muted
+                                            font.pixelSize: 16
+                                        }
+                                        MouseArea {
+                                            id: openSubMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.navigatePicker(modelData.path)
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: dirMa
+                                    anchors.fill: parent
+                                    anchors.rightMargin: modelData.has_subdirs ? 34 : 0
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        root.pickerSelectedPath = (root.pickerSelectedPath === modelData.path)
+                                                                  ? ""
+                                                                  : modelData.path;
+                                    }
+                                    onDoubleClicked: root.navigatePicker(modelData.path)
+                                }
+                            }
+                        }
+
+                        // Empty state when folder has no subfolders
+                        ColumnLayout {
+                            visible: root.filteredPickerSubdirs.length === 0
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Text {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: root.pickerFilter.length > 0 ? "No matching subfolders" : "No subfolders here"
+                                color: Theme.muted
+                                font.pixelSize: 13
+                            }
+                            Text {
+                                visible: root.pickerFilter.length === 0
+                                Layout.alignment: Qt.AlignHCenter
+                                text: "Click the button below to include \"" + Daemon.dirBaseName(root.pickerDir) + "\"."
+                                color: Theme.muted
+                                opacity: 0.78
+                                font.pixelSize: 12
+                            }
+                        }
+                    }
+                }
+
+                // Unambiguous confirmation footer showing EXACT chosen folder & path
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 1
+                    color: Theme.border
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 12
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
+                        Text {
+                            text: root.pickerSelectedPath.length > 0 ? "Selected subfolder:" : "Current folder:"
+                            color: Theme.muted
+                            font.pixelSize: 11
+                        }
+                        Text {
+                            text: root.prettyLocalPath(root.pickerTargetPath())
+                            color: Theme.foreground
+                            font.pixelSize: 12
+                            font.family: "monospace"
+                            elide: Text.ElideMiddle
+                            Layout.fillWidth: true
+                        }
+                    }
+
+                    ActionBtn {
+                        text: "Cancel"
+                        onClicked: root.showFolderPicker = false
+                    }
+
+                    ActionBtn {
+                        primary: true
+                        enabled: root.pickerTargetPath().length > 0
+                        text: "Include \"" + Daemon.dirBaseName(root.pickerTargetPath()) + "\""
+                        onClicked: {
+                            const chosen = root.pickerTargetPath();
+                            root.showFolderPicker = false;
+                            Daemon.importFolderPath(chosen);
                         }
                     }
                 }

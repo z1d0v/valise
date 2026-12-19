@@ -10,9 +10,10 @@ use crate::crypto::format_device_id;
 use crate::daemon::{DaemonHandle, SyncHealth};
 use crate::mdns::list_local_ipv4_interfaces;
 use crate::scanner::{
-    create_drive_dir, delete_drive_item, empty_trash, import_into_drive, list_all_drive_dirs,
-    list_conflicts, list_drive_dir, list_trash, move_drive_item, rename_drive_item,
-    resolve_conflict, restore_trash_item, ConflictItem, TrashItem,
+    create_drive_dir, delete_drive_item, empty_trash, import_into_drive_with_progress,
+    list_all_drive_dirs, list_conflicts, list_drive_dir, list_trash, move_drive_item,
+    rename_drive_item, resolve_conflict, restore_trash_item, validate_import_sources, ConflictItem,
+    TrashItem,
 };
 use crate::sync::TransferProgress;
 
@@ -286,11 +287,26 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
         ("POST", "/api/files/import") => match serde_json::from_slice::<ImportReq>(body) {
             Ok(req) => {
                 let root = daemon.primary_vault_root();
-                match import_into_drive(&root, &req.target_dir, &req.source_paths) {
-                    Ok(count) => {
-                        daemon.rescan_all_folders();
-                        daemon.trigger_mesh_relay();
-                        send_json(&mut stream, 200, json!({ "ok": true, "imported": count })).await?
+                match validate_import_sources(&root, &req.target_dir, &req.source_paths) {
+                    Ok(_) => {
+                        let d = daemon.clone();
+                        let target_dir = req.target_dir.clone();
+                        let source_paths = req.source_paths.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let prog = Some(d.progress.clone());
+                            if let Err(e) = import_into_drive_with_progress(
+                                &root,
+                                &target_dir,
+                                &source_paths,
+                                &prog,
+                            ) {
+                                eprintln!("[valise] import error: {e:#}");
+                                return;
+                            }
+                            d.rescan_all_folders_with_progress(true);
+                            d.trigger_mesh_relay();
+                        });
+                        send_json(&mut stream, 200, json!({ "ok": true, "queued": true })).await?
                     }
                     Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
                 }
@@ -302,8 +318,11 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                 let root = daemon.primary_vault_root();
                 match delete_drive_item(&root, &req.rel_path) {
                     Ok(()) => {
-                        daemon.rescan_all_folders();
-                        daemon.trigger_mesh_relay();
+                        let d = daemon.clone();
+                        tokio::task::spawn_blocking(move || {
+                            d.rescan_all_folders();
+                            d.trigger_mesh_relay();
+                        });
                         send_json(&mut stream, 200, json!({ "ok": true })).await?
                     }
                     Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,

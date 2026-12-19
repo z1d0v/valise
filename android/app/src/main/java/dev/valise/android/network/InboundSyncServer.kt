@@ -72,7 +72,7 @@ object InboundSyncServer {
         val dataDir = File(appContext.filesDir, "valise")
         val identity = DeviceIdentity.loadOrGenerateHardwareBacked(dataDir)
         val fileCrypto = EncryptedFileStore.loadOrCreateHardwareBacked(dataDir)
-        val store = SqliteVaultStore(appContext, fileCrypto)
+        val store = SqliteVaultStore.getInstance(appContext, fileCrypto)
         val devName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
         val engine = SyncEngine(identity, devName, store, fileCrypto, opaqueBlobMode = true)
 

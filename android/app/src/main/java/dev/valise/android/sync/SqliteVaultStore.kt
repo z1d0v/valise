@@ -23,9 +23,30 @@ class SqliteVaultStore(
     private val fileCrypto: EncryptedFileStore? = null
 ) : SQLiteOpenHelper(context, "valise_state.db", null, 3), VaultStoreApi {
 
+    companion object {
+        private val singletonLock = Any()
+        @Volatile
+        private var sharedInstance: SqliteVaultStore? = null
+
+        fun getInstance(context: Context, fileCrypto: EncryptedFileStore?): SqliteVaultStore {
+            sharedInstance?.let { return it }
+            return synchronized(singletonLock) {
+                sharedInstance ?: SqliteVaultStore(context.applicationContext, fileCrypto).also {
+                    sharedInstance = it
+                }
+            }
+        }
+    }
+
     private val gson = Gson()
     private val chunkListType = object : TypeToken<List<ChunkMeta>>() {}.type
     private val vvMapType = object : TypeToken<Map<String, Long>>() {}.type
+    private val cacheLock = Any()
+    private val filesCache = mutableMapOf<String, MutableMap<String, FileRecord>>()
+    private var pinnedCache: MutableSet<String>? = null
+    private var trustedCache: MutableMap<String, TrustedPeer>? = null
+    private var pendingCache: MutableMap<String, PendingPair>? = null
+    private var eventsCache: MutableList<SyncEventRecord>? = null
     @Volatile
     private var needsVacuum = false
 
@@ -260,38 +281,46 @@ class SqliteVaultStore(
         writableDatabase.update("folders", cv, "folder_id = ?", arrayOf(folderId))
     }
 
+    override fun <T> runInTransaction(block: () -> T): T {
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        return try {
+            val res = block()
+            db.setTransactionSuccessful()
+            res
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     override fun removeFolder(folderId: String) {
         writableDatabase.delete("files_v3", "folder_id = ?", arrayOf(folderId))
         writableDatabase.delete("folders", "folder_id = ?", arrayOf(folderId))
+        synchronized(cacheLock) {
+            filesCache.remove(folderId)
+        }
     }
 
-    override fun listTrustedPeers(): List<TrustedPeer> {
-        val out = mutableListOf<TrustedPeer>()
-        readableDatabase.rawQuery(
-            "SELECT enc_payload FROM trusted_peers_v3",
-            null
-        ).use { c ->
+    private fun loadTrustedMapLocked(): MutableMap<String, TrustedPeer> {
+        trustedCache?.let { return it }
+        val map = linkedMapOf<String, TrustedPeer>()
+        readableDatabase.rawQuery("SELECT enc_payload FROM trusted_peers_v3", null).use { c ->
             while (c.moveToNext()) {
                 runCatching {
                     gson.fromJson(dec(c.getBlob(0)), TrustedPeer::class.java)
-                }.getOrNull()?.let { out.add(it) }
+                }.getOrNull()?.let { map[it.deviceId] = it }
             }
         }
-        return out.sortedBy { it.deviceName.lowercase() }
+        trustedCache = map
+        return map
     }
 
-    override fun getTrustedPeer(deviceId: String): TrustedPeer? {
-        readableDatabase.rawQuery(
-            "SELECT enc_payload FROM trusted_peers_v3 WHERE device_id = ?",
-            arrayOf(deviceId)
-        ).use { c ->
-            if (c.moveToFirst()) {
-                return runCatching {
-                    gson.fromJson(dec(c.getBlob(0)), TrustedPeer::class.java)
-                }.getOrNull()
-            }
-        }
-        return null
+    override fun listTrustedPeers(): List<TrustedPeer> = synchronized(cacheLock) {
+        loadTrustedMapLocked().values.sortedBy { it.deviceName.lowercase() }
+    }
+
+    override fun getTrustedPeer(deviceId: String): TrustedPeer? = synchronized(cacheLock) {
+        loadTrustedMapLocked()[deviceId]
     }
 
     override fun upsertTrustedPeer(peer: TrustedPeer) {
@@ -301,25 +330,35 @@ class SqliteVaultStore(
         }
         writableDatabase.insertWithOnConflict("trusted_peers_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         writableDatabase.delete("pending_pairs_v3", "device_id = ?", arrayOf(peer.deviceId))
+        synchronized(cacheLock) {
+            trustedCache?.set(peer.deviceId, peer)
+            pendingCache?.remove(peer.deviceId)
+        }
     }
 
     override fun removeTrustedPeer(deviceId: String) {
         writableDatabase.delete("trusted_peers_v3", "device_id = ?", arrayOf(deviceId))
+        synchronized(cacheLock) {
+            trustedCache?.remove(deviceId)
+        }
     }
 
-    override fun listPendingPairs(): List<PendingPair> {
-        val out = mutableListOf<PendingPair>()
-        readableDatabase.rawQuery(
-            "SELECT enc_payload FROM pending_pairs_v3 ORDER BY seen_at DESC",
-            null
-        ).use { c ->
+    private fun loadPendingMapLocked(): MutableMap<String, PendingPair> {
+        pendingCache?.let { return it }
+        val map = linkedMapOf<String, PendingPair>()
+        readableDatabase.rawQuery("SELECT enc_payload FROM pending_pairs_v3 ORDER BY seen_at DESC", null).use { c ->
             while (c.moveToNext()) {
                 runCatching {
                     gson.fromJson(dec(c.getBlob(0)), PendingPair::class.java)
-                }.getOrNull()?.let { out.add(it) }
+                }.getOrNull()?.let { map[it.deviceId] = it }
             }
         }
-        return out
+        pendingCache = map
+        return map
+    }
+
+    override fun listPendingPairs(): List<PendingPair> = synchronized(cacheLock) {
+        loadPendingMapLocked().values.sortedByDescending { it.seenAt }
     }
 
     override fun recordPendingPair(p: PendingPair) {
@@ -329,6 +368,9 @@ class SqliteVaultStore(
             put("enc_payload", enc(gson.toJson(p)))
         }
         writableDatabase.insertWithOnConflict("pending_pairs_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        synchronized(cacheLock) {
+            pendingCache?.set(p.deviceId, p)
+        }
     }
 
     override fun approvePendingPair(deviceId: String): TrustedPeer? {
@@ -340,21 +382,56 @@ class SqliteVaultStore(
 
     override fun rejectPendingPair(deviceId: String) {
         writableDatabase.delete("pending_pairs_v3", "device_id = ?", arrayOf(deviceId))
+        synchronized(cacheLock) {
+            pendingCache?.remove(deviceId)
+        }
     }
 
     override fun listFiles(folderId: String): List<FileRecord> {
-        val out = mutableListOf<FileRecord>()
+        synchronized(cacheLock) {
+            filesCache[folderId]?.let { cached ->
+                return cached.values.sortedBy { it.relPath }
+            }
+        }
+
+        val loaded = linkedMapOf<String, FileRecord>()
+        val legacyUpgrade = mutableListOf<Pair<String, FileRecord>>()
         readableDatabase.rawQuery(
-            "SELECT enc_payload FROM files_v3 WHERE folder_id = ?",
+            "SELECT path_hash, enc_payload FROM files_v3 WHERE folder_id = ?",
             arrayOf(folderId)
         ).use { c ->
             while (c.moveToNext()) {
-                runCatching {
-                    gson.fromJson(dec(c.getBlob(0)), FileRecord::class.java)
-                }.getOrNull()?.let { out.add(it) }
+                val pathHash = c.getString(0)
+                val blob = c.getBlob(1)
+                val rec = runCatching {
+                    gson.fromJson(dec(blob), FileRecord::class.java)
+                }.getOrNull() ?: continue
+                loaded[rec.relPath] = rec
+                if (fileCrypto?.isLegacyVls2(blob) == true) {
+                    legacyUpgrade.add(pathHash to rec)
+                }
             }
         }
-        return out.sortedBy { it.relPath }
+
+        // Transparent one-time upgrade of legacy VLS2 (TEE-per-row) entries to fast VLS3 (hardware-wrapped DEK)
+        if (legacyUpgrade.isNotEmpty()) {
+            runCatching {
+                runInTransaction {
+                    val db = writableDatabase
+                    for ((ph, rec) in legacyUpgrade) {
+                        val cv = ContentValues().apply {
+                            put("enc_payload", enc(gson.toJson(rec)))
+                        }
+                        db.update("files_v3", cv, "folder_id = ? AND path_hash = ?", arrayOf(folderId, ph))
+                    }
+                }
+            }
+        }
+
+        return synchronized(cacheLock) {
+            val map = filesCache.getOrPut(folderId) { loaded }
+            map.values.sortedBy { it.relPath }
+        }
     }
 
     override fun upsertFile(folderId: String, rec: FileRecord) {
@@ -364,16 +441,25 @@ class SqliteVaultStore(
             put("enc_payload", enc(gson.toJson(rec)))
         }
         writableDatabase.insertWithOnConflict("files_v3", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        synchronized(cacheLock) {
+            filesCache[folderId]?.set(rec.relPath, rec)
+        }
     }
 
     override fun listPinnedPaths(): Set<String> {
+        synchronized(cacheLock) {
+            pinnedCache?.let { return it.toSet() }
+        }
         val out = linkedSetOf<String>()
         readableDatabase.rawQuery("SELECT enc_path FROM pinned_paths_v3", null).use { c ->
             while (c.moveToNext()) {
                 runCatching { dec(c.getBlob(0)) }.getOrNull()?.let { out.add(it) }
             }
         }
-        return out
+        synchronized(cacheLock) {
+            pinnedCache = out
+            return out.toSet()
+        }
     }
 
     override fun setPinned(relPath: String, pinned: Boolean) {
@@ -389,6 +475,11 @@ class SqliteVaultStore(
         } else {
             writableDatabase.delete("pinned_paths_v3", "path_hash = ?", arrayOf(key))
         }
+        synchronized(cacheLock) {
+            pinnedCache?.let { set ->
+                if (pinned) set.add(clean) else set.remove(clean)
+            }
+        }
     }
 
     override fun logEvent(kind: String, message: String) {
@@ -401,9 +492,18 @@ class SqliteVaultStore(
         writableDatabase.execSQL(
             "DELETE FROM sync_events_v3 WHERE id NOT IN (SELECT id FROM sync_events_v3 ORDER BY id DESC LIMIT 200)"
         )
+        synchronized(cacheLock) {
+            eventsCache?.let { list ->
+                list.add(0, ev)
+                if (list.size > 100) list.subList(100, list.size).clear()
+            }
+        }
     }
 
     override fun listEvents(): List<SyncEventRecord> {
+        synchronized(cacheLock) {
+            eventsCache?.let { return it.toList() }
+        }
         val out = mutableListOf<SyncEventRecord>()
         readableDatabase.rawQuery(
             "SELECT enc_payload FROM sync_events_v3 ORDER BY id DESC LIMIT 100",
@@ -415,6 +515,9 @@ class SqliteVaultStore(
                 }.getOrNull()?.let { out.add(it) }
             }
         }
-        return out
+        synchronized(cacheLock) {
+            eventsCache = out
+            return out.toList()
+        }
     }
 }

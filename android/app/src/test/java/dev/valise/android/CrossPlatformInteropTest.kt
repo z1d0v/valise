@@ -327,9 +327,9 @@ class CrossPlatformInteropTest {
             assertEquals(1, r.filesPulled)
             assertEquals(1, r.filesPushed)
 
-            // 1. On Android disk: file MUST be encrypted (starts with "VLS1" magic, zero plaintext!)
+            // 1. On Android disk: file MUST be encrypted (starts with "VLS4" magic, zero plaintext!)
             val rawDiskBytes = File(phoneVault, "passport.txt").readBytes()
-            assertTrue("Android file must start with VLS1 magic", String(rawDiskBytes, 0, 4) == "VLS1")
+            assertTrue("Android file must start with VLS4 magic", String(rawDiskBytes, 0, 4) == "VLS4")
             assertTrue("Plaintext must NOT exist on Android disk!", !String(rawDiskBytes).contains(secretFromServer))
 
             // 2. Decrypting in RAM restores exact original bytes
@@ -521,10 +521,10 @@ class CrossPlatformInteropTest {
             val phoneStore = VaultStore(File(phoneData, "state.json"))
             phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
 
-            // Verify VLS2 catalog payload encryption hides plaintext metadata
+            // Verify VLS3 hardware-wrapped DEK catalog payload encryption hides plaintext metadata
             val encMeta = fileCrypto.encryptString("Private/tax_2026.pdf")
-            assertTrue("VLS2 ciphertext must start with VLS2", String(encMeta, 0, 4) == "VLS2")
-            assertTrue("VLS2 ciphertext must not leak filename", !String(encMeta).contains("tax_2026"))
+            assertTrue("VLS3 ciphertext must start with VLS3", String(encMeta, 0, 4) == "VLS3")
+            assertTrue("VLS3 ciphertext must not leak filename", !String(encMeta).contains("tax_2026"))
             assertEquals("Private/tax_2026.pdf", fileCrypto.decryptString(encMeta))
 
             // Seed legacy mirrored files/folders on Android prior to migration
@@ -580,7 +580,7 @@ class CrossPlatformInteropTest {
             val blob = engine.resolveCachedFile("FromServer/passport_notes.txt")
             assertTrue("Expected opaque blob on disk", blob != null && blob.isFile && blob.name.endsWith(".vls"))
             val rawBlob = blob!!.readBytes()
-            assertEquals("VLS1", String(rawBlob, 0, 4))
+            assertEquals("VLS4", String(rawBlob, 0, 4))
             assertTrue(!String(rawBlob).contains("CONFIDENTIAL-SERVER-RECORD"))
             assertEquals("CONFIDENTIAL-SERVER-RECORD-42", String(fileCrypto.readDecryptedBytes(blob)))
 

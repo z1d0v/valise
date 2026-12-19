@@ -3,12 +3,55 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 use crate::chunker::{chunk_file, ChunkMeta};
 use crate::state::{increment_vv, now_ms, FileRecord, FolderRecord, StateDb};
+use crate::sync::{ProgressHandle, TransferProgress};
 use crate::{DIR_MARKER_HASH, DIR_MODE, STAGE_DIR_NAME, TMP_PREFIX, TRASH_DIR_NAME};
+
+fn update_progress(progress: &Option<ProgressHandle>, p: TransferProgress) {
+    if let Some(h) = progress {
+        if let Ok(mut w) = h.write() {
+            *w = p;
+        }
+    }
+}
+
+fn reset_progress(progress: &Option<ProgressHandle>) {
+    update_progress(
+        progress,
+        TransferProgress {
+            active: false,
+            phase: "idle".into(),
+            ..Default::default()
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn copy_file_fast(src: &Path, dst: &Path) -> Result<u64> {
+    use std::os::unix::io::AsRawFd;
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let src_file = fs::File::open(src)?;
+    let meta = src_file.metadata()?;
+    let dst_file = fs::File::create(dst)?;
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
+    if rc == 0 {
+        let _ = dst_file.set_permissions(meta.permissions());
+        drop(dst_file);
+        return Ok(meta.len());
+    }
+    drop(dst_file);
+    drop(src_file);
+    Ok(fs::copy(src, dst)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_file_fast(src: &Path, dst: &Path) -> Result<u64> {
+    Ok(fs::copy(src, dst)?)
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct ScanStats {
@@ -192,8 +235,64 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
         if s.is_dir() {
             count += copy_dir_recursive(&s, &d)?;
         } else if s.is_file() {
-            fs::copy(&s, &d)?;
+            copy_file_fast(&s, &d)?;
             count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn copy_dir_recursive_progress(
+    src: &Path,
+    dst: &Path,
+    files_done: &mut usize,
+    files_total: usize,
+    bytes_done: &mut u64,
+    bytes_total: u64,
+    started_at: Instant,
+    progress: &Option<ProgressHandle>,
+) -> Result<usize> {
+    fs::create_dir_all(dst)?;
+    let mut count = 0usize;
+    for entry in fs::read_dir(src)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_internal_name(&name) {
+            continue;
+        }
+        let s = entry.path();
+        let d = dst.join(&name);
+        if s.is_dir() {
+            count += copy_dir_recursive_progress(
+                &s,
+                &d,
+                files_done,
+                files_total,
+                bytes_done,
+                bytes_total,
+                started_at,
+                progress,
+            )?;
+        } else if s.is_file() {
+            let copied = copy_file_fast(&s, &d)?;
+            *files_done += 1;
+            *bytes_done += copied;
+            count += 1;
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            update_progress(
+                progress,
+                TransferProgress {
+                    active: true,
+                    phase: "importing".into(),
+                    peer_name: String::new(),
+                    folder_id: crate::DEFAULT_VAULT_ID.into(),
+                    current_file: name,
+                    files_done: *files_done,
+                    files_total,
+                    bytes_done: *bytes_done,
+                    bytes_total,
+                    speed_bps: (*bytes_done as f64 / elapsed) as u64,
+                },
+            );
         }
     }
     Ok(count)
@@ -220,7 +319,44 @@ fn unique_dest_path(dir: &Path, base_name: &str) -> PathBuf {
     dir.join(format!("{base_name}-{}", now_ms()))
 }
 
+pub fn validate_import_sources(root: &Path, target_rel_dir: &str, source_paths: &[String]) -> Result<Vec<PathBuf>> {
+    let clean_dir = target_rel_dir.trim_matches('/');
+    let dst_dir = if clean_dir.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(validate_rel(clean_dir)?)
+    };
+    let mut valid = Vec::new();
+    for src_str in source_paths {
+        let src = PathBuf::from(src_str.trim());
+        if !src.exists() {
+            continue;
+        }
+        if src.is_dir() {
+            if let (Ok(cs), Ok(cd)) = (fs::canonicalize(&src), fs::canonicalize(&dst_dir)) {
+                if cd.starts_with(&cs) {
+                    bail!("Cannot import a folder into itself");
+                }
+            }
+        }
+        valid.push(src);
+    }
+    if valid.is_empty() {
+        bail!("No valid files or folders selected");
+    }
+    Ok(valid)
+}
+
 pub fn import_into_drive(root: &Path, target_rel_dir: &str, source_paths: &[String]) -> Result<usize> {
+    import_into_drive_with_progress(root, target_rel_dir, source_paths, &None)
+}
+
+pub fn import_into_drive_with_progress(
+    root: &Path,
+    target_rel_dir: &str,
+    source_paths: &[String],
+    progress: &Option<ProgressHandle>,
+) -> Result<usize> {
     if !root.exists() {
         fs::create_dir_all(root)?;
     }
@@ -232,29 +368,98 @@ pub fn import_into_drive(root: &Path, target_rel_dir: &str, source_paths: &[Stri
     };
     fs::create_dir_all(&dst_dir)?;
 
-    let mut imported = 0usize;
-    for src_str in source_paths {
-        let src = PathBuf::from(src_str.trim());
-        if !src.exists() {
-            continue;
+    let sources = validate_import_sources(root, target_rel_dir, source_paths)?;
+
+    // Fast metadata pre-pass so UI shows accurate file count & byte progress
+    let mut files_total = 0usize;
+    let mut bytes_total = 0u64;
+    for src in &sources {
+        if src.is_dir() {
+            for e in WalkDir::new(src)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| !is_internal_name(&e.file_name().to_string_lossy()))
+                .flatten()
+            {
+                if e.file_type().is_file() {
+                    files_total += 1;
+                    bytes_total += e.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+            }
+        } else if src.is_file() {
+            files_total += 1;
+            bytes_total += fs::metadata(src).map(|m| m.len()).unwrap_or(0);
         }
+    }
+
+    let started_at = Instant::now();
+    let mut files_done = 0usize;
+    let mut bytes_done = 0u64;
+
+    if files_total > 0 {
+        let first_name = sources[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("files")
+            .to_string();
+        update_progress(
+            progress,
+            TransferProgress {
+                active: true,
+                phase: "importing".into(),
+                peer_name: String::new(),
+                folder_id: crate::DEFAULT_VAULT_ID.into(),
+                current_file: first_name,
+                files_done: 0,
+                files_total,
+                bytes_done: 0,
+                bytes_total,
+                speed_bps: 0,
+            },
+        );
+    }
+
+    let mut imported = 0usize;
+    for src in &sources {
         let Some(base_name) = src.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let dst = unique_dest_path(&dst_dir, base_name);
         if src.is_dir() {
-            // Guard against copying a directory into itself
-            if let (Ok(cs), Ok(cd)) = (fs::canonicalize(&src), fs::canonicalize(&dst_dir)) {
-                if cd.starts_with(&cs) {
-                    bail!("Cannot import a folder into itself");
-                }
-            }
-            imported += copy_dir_recursive(&src, &dst)?;
+            imported += copy_dir_recursive_progress(
+                src,
+                &dst,
+                &mut files_done,
+                files_total,
+                &mut bytes_done,
+                bytes_total,
+                started_at,
+                progress,
+            )?;
         } else if src.is_file() {
-            fs::copy(&src, &dst)?;
+            let copied = copy_file_fast(src, &dst)?;
+            files_done += 1;
+            bytes_done += copied;
             imported += 1;
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            update_progress(
+                progress,
+                TransferProgress {
+                    active: true,
+                    phase: "importing".into(),
+                    peer_name: String::new(),
+                    folder_id: crate::DEFAULT_VAULT_ID.into(),
+                    current_file: base_name.to_string(),
+                    files_done,
+                    files_total,
+                    bytes_done,
+                    bytes_total,
+                    speed_bps: (bytes_done as f64 / elapsed) as u64,
+                },
+            );
         }
     }
+    reset_progress(progress);
     Ok(imported)
 }
 
@@ -443,6 +648,15 @@ fn file_mode(_meta: &fs::Metadata) -> u32 {
 /// Scans a single folder, updating the SQLite index incrementally.
 /// Unchanged files (same size & mtime_ms) are skipped without re-hashing.
 pub fn scan_folder(db: &StateDb, folder: &FolderRecord, device_id: &str) -> Result<ScanStats> {
+    scan_folder_with_progress(db, folder, device_id, &None)
+}
+
+pub fn scan_folder_with_progress(
+    db: &StateDb,
+    folder: &FolderRecord,
+    device_id: &str,
+    progress: &Option<ProgressHandle>,
+) -> Result<ScanStats> {
     let root = PathBuf::from(&folder.local_path);
     if !root.exists() {
         fs::create_dir_all(&root)?;
@@ -457,6 +671,7 @@ pub fn scan_folder(db: &StateDb, folder: &FolderRecord, device_id: &str) -> Resu
 
     let mut seen_paths = HashSet::new();
     let mut stats = ScanStats::default();
+    let mut to_chunk: Vec<(PathBuf, String, u64, i64, u32)> = Vec::new();
 
     for entry in WalkDir::new(&root)
         .follow_links(false)
@@ -528,8 +743,38 @@ pub fn scan_folder(db: &StateDb, folder: &FolderRecord, device_id: &str) -> Resu
                 continue;
             }
         }
+        to_chunk.push((entry.path().to_path_buf(), rel_path, size, mtime_ms, mode));
+    }
 
-        let chunked = chunk_file(entry.path())?;
+    let bytes_total: u64 = to_chunk.iter().map(|x| x.2).sum();
+    let files_total = to_chunk.len();
+    let report_indexing = progress.is_some() && (bytes_total >= 2 * 1024 * 1024 || files_total >= 8);
+    let started_at = Instant::now();
+    let mut bytes_done = 0u64;
+
+    for (idx, (abs_path, rel_path, size, mtime_ms, mode)) in to_chunk.into_iter().enumerate() {
+        if report_indexing {
+            let short_name = rel_path.rsplit('/').next().unwrap_or(&rel_path).to_string();
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            update_progress(
+                progress,
+                TransferProgress {
+                    active: true,
+                    phase: "indexing".into(),
+                    peer_name: String::new(),
+                    folder_id: folder.folder_id.clone(),
+                    current_file: short_name,
+                    files_done: idx,
+                    files_total,
+                    bytes_done,
+                    bytes_total,
+                    speed_bps: (bytes_done as f64 / elapsed) as u64,
+                },
+            );
+        }
+
+        let chunked = chunk_file(&abs_path)?;
+        bytes_done += size;
         let next_version = match existing.get(&rel_path) {
             Some(prev) if !prev.deleted && prev.file_hash == chunked.file_hash => {
                 prev.version.clone()
@@ -558,6 +803,10 @@ pub fn scan_folder(db: &StateDb, folder: &FolderRecord, device_id: &str) -> Resu
         db.upsert_file(&record)?;
         stats.added_or_updated += 1;
         stats.changed_paths.push(rel_path);
+    }
+
+    if report_indexing {
+        reset_progress(progress);
     }
 
     for (rel_path, prev) in existing {

@@ -100,10 +100,13 @@ import dev.valise.android.sync.DEFAULT_VAULT_ID
 import dev.valise.android.sync.DriveBrowserItem
 import dev.valise.android.sync.FolderConfig
 import dev.valise.android.sync.LocalStorageExporter
+import dev.valise.android.sync.PendingPair
 import dev.valise.android.sync.SqliteVaultStore
 import dev.valise.android.sync.SyncEngine
+import dev.valise.android.sync.SyncEventRecord
 import dev.valise.android.sync.SyncResult
 import dev.valise.android.sync.TransferProgress
+import dev.valise.android.sync.TrustedPeer
 import dev.valise.android.sync.VaultStoreApi
 import dev.valise.android.ui.BiometricLockScreen
 import dev.valise.android.ui.DarkValisePalette
@@ -169,7 +172,7 @@ class MainActivity : ComponentActivity() {
         vaultDir = File(filesDir, "vault").apply { mkdirs() }
         identity = DeviceIdentity.loadOrGenerateHardwareBacked(dataDir)
         fileCrypto = EncryptedFileStore.loadOrCreateHardwareBacked(dataDir)
-        store = SqliteVaultStore(applicationContext, fileCrypto)
+        store = SqliteVaultStore.getInstance(applicationContext, fileCrypto)
 
         val prefs = getSharedPreferences("valise_prefs", MODE_PRIVATE)
         if (prefs.getBoolean("app_lock_enabled", false)) {
@@ -192,7 +195,6 @@ class MainActivity : ComponentActivity() {
 
         val devName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
         syncEngine = SyncEngine(identity, devName, store, fileCrypto, opaqueBlobMode = true)
-        syncEngine.migrateLegacyMirroredFilesToBlobs()
         discovery = LanDiscoveryManager(this, identity.deviceId)
         wifiDirect = WifiDirectController(this)
 
@@ -421,10 +423,17 @@ private fun ValiseApp(
     var offlineOnly by remember { mutableStateOf(false) }
     var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    var driveItems by remember { mutableStateOf(syncEngine.browseDrive("", "")) }
-    var trustedPeers by remember { mutableStateOf(store.listTrustedPeers()) }
-    var pendingPairs by remember { mutableStateOf(store.listPendingPairs()) }
-    var events by remember { mutableStateOf(store.listEvents()) }
+    var driveItems by remember { mutableStateOf<List<DriveBrowserItem>>(emptyList()) }
+    var trustedPeers by remember { mutableStateOf<List<TrustedPeer>>(emptyList()) }
+    var pendingPairs by remember { mutableStateOf<List<PendingPair>>(emptyList()) }
+    var events by remember { mutableStateOf<List<SyncEventRecord>>(emptyList()) }
+    var cachedDirPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var totalCatalogFiles by remember { mutableIntStateOf(0) }
+    var cachedCount by remember { mutableIntStateOf(0) }
+    var cachedBytes by remember { mutableLongStateOf(0L) }
+    var pinnedCount by remember { mutableIntStateOf(0) }
+    var initialLoaded by remember { mutableStateOf(false) }
+    var refreshSeq by remember { mutableIntStateOf(0) }
     var syncing by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(TransferProgress()) }
 
@@ -500,10 +509,48 @@ private fun ValiseApp(
     val devModelName = remember { Build.MODEL?.ifBlank { "Android" } ?: "Android" }
 
     fun refreshUi() {
-        driveItems = syncEngine.browseDrive(currentPath, if (searchOpen) searchQuery else "")
-        trustedPeers = store.listTrustedPeers()
-        pendingPairs = store.listPendingPairs()
-        events = store.listEvents()
+        val seq = ++refreshSeq
+        val pathSnap = currentPath
+        val querySnap = if (searchOpen) searchQuery else ""
+        scope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                val items = syncEngine.browseDrive(pathSnap, querySnap)
+                val peers = store.listTrustedPeers()
+                val pending = store.listPendingPairs()
+                val evs = store.listEvents()
+                val activeFiles = store.listFiles(DEFAULT_VAULT_ID).filter { !it.deleted && !it.isDirEntry() }
+                val dirsWithCached = hashSetOf<String>()
+                for (rec in activeFiles) {
+                    if (syncEngine.resolveCachedFile(rec.relPath) != null) {
+                        var p = rec.relPath.substringBeforeLast('/', "")
+                        while (p.isNotEmpty()) {
+                            dirsWithCached.add(p)
+                            p = p.substringBeforeLast('/', "")
+                        }
+                    }
+                }
+                val (cCount, cBytes) = syncEngine.cachedStorageSummary()
+                val pCount = store.listPinnedPaths().size
+                listOf(items, peers, pending, evs, dirsWithCached, activeFiles.size, cCount, cBytes, pCount)
+            }
+            if (seq == refreshSeq) {
+                @Suppress("UNCHECKED_CAST")
+                driveItems = snap[0] as List<DriveBrowserItem>
+                @Suppress("UNCHECKED_CAST")
+                trustedPeers = snap[1] as List<TrustedPeer>
+                @Suppress("UNCHECKED_CAST")
+                pendingPairs = snap[2] as List<PendingPair>
+                @Suppress("UNCHECKED_CAST")
+                events = snap[3] as List<SyncEventRecord>
+                @Suppress("UNCHECKED_CAST")
+                cachedDirPaths = snap[4] as Set<String>
+                totalCatalogFiles = snap[5] as Int
+                cachedCount = snap[6] as Int
+                cachedBytes = snap[7] as Long
+                pinnedCount = snap[8] as Int
+                initialLoaded = true
+            }
+        }
     }
 
     // Keep TCP :47747 listener active while Valise is open (coordinated with ValiseSyncService)
@@ -553,8 +600,7 @@ private fun ValiseApp(
     }
 
     // Collect ALL reachable trusted endpoints (deduplicated: live LAN mDNS -> Wi-Fi Direct -> saved lastAddr)
-    fun collectReachableTrustedEndpoints(): List<Triple<String?, String, Int>> {
-        val peers = store.listTrustedPeers()
+    fun collectReachableTrustedEndpoints(peers: List<TrustedPeer> = trustedPeers): List<Triple<String?, String, Int>> {
         val trustedIds = peers.map { it.deviceId }.toSet()
         val seenIds = linkedSetOf<String>()
         val seenHosts = linkedSetOf<String>()
@@ -754,16 +800,23 @@ private fun ValiseApp(
         }
     }
 
-    // Automatically sync on launch when paired so status dot turns green immediately on home Wi-Fi
+    // Non-blocking startup: migrate legacy mirrored files off Main thread, load catalog, then auto-sync
     LaunchedEffect(Unit) {
-        if (store.listTrustedPeers().isNotEmpty()) {
+        val hasPeers = withContext(Dispatchers.IO) {
+            syncEngine.migrateLegacyMirroredFilesToBlobs()
+            store.listTrustedPeers().isNotEmpty()
+        }
+        refreshUi()
+        if (hasPeers) {
+            val peers = withContext(Dispatchers.IO) { store.listTrustedPeers() }
+            trustedPeers = peers
             syncAllReachable(silent = true)
         }
     }
 
     // Automatically refresh catalog when any trusted peer appears on LAN and hasn't caught up yet
-    LaunchedEffect(discoveredPeers) {
-        val trustedIds = store.listTrustedPeers().map { it.deviceId }.toSet()
+    LaunchedEffect(discoveredPeers, trustedPeers) {
+        val trustedIds = trustedPeers.map { it.deviceId }.toSet()
         val needsSync = discoveredPeers.any { peer ->
             peer.deviceId in trustedIds && getPeerSyncedRev(peer.deviceId) < localStateRev
         }
@@ -909,8 +962,9 @@ private fun ValiseApp(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // Slim live transfer strip at very top whenever active
-            if (progress.active) {
+            // Live syncing indicator: determinate transfer strip when streaming bytes,
+            // or a razor-sharp animated champagne-gold bar during handshake/catalog sync (never blocks UI)
+            if (progress.active && progress.bytesTotal > 0L) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -919,7 +973,7 @@ private fun ValiseApp(
                 ) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(
-                            progress.currentFile.ifBlank { "Syncing..." },
+                            progress.currentFile.ifBlank { "Syncing…" },
                             fontSize = 12.sp,
                             color = TextMain,
                             maxLines = 1,
@@ -934,16 +988,20 @@ private fun ValiseApp(
                         )
                     }
                     Spacer(Modifier.height(5.dp))
-                    val frac = if (progress.bytesTotal > 0L) {
-                        (progress.bytesDone.toFloat() / progress.bytesTotal.toFloat()).coerceIn(0f, 1f)
-                    } else 0.4f
+                    val frac = (progress.bytesDone.toFloat() / progress.bytesTotal.toFloat()).coerceIn(0f, 1f)
                     LinearProgressIndicator(
                         progress = { frac },
-                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
                         color = Accent,
                         trackColor = BgDark
                     )
                 }
+            } else if (syncing || progress.active) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(2.5.dp),
+                    color = Accent,
+                    trackColor = Accent.copy(alpha = 0.16f)
+                )
             }
 
             when (selectedTab) {
@@ -951,15 +1009,11 @@ private fun ValiseApp(
                 // TAB 0: FILES (PROTON DRIVE × VALISE BROWSER)
                 // =============================================================
                 0 -> {
-                    val displayedItems = remember(driveItems, offlineOnly, sortField, sortAsc) {
+                    val displayedItems = remember(driveItems, offlineOnly, cachedDirPaths, sortField, sortAsc) {
                         val filtered = if (offlineOnly) {
-                            val activeRecs = store.listFiles(DEFAULT_VAULT_ID).filter { !it.deleted && !it.isDirEntry() }
                             driveItems.filter { item ->
                                 if (item.isDir) {
-                                    item.isPinned || item.isCached || activeRecs.any { rec ->
-                                        rec.relPath.startsWith("${item.relPath}/") &&
-                                            syncEngine.resolveCachedFile(rec.relPath) != null
-                                    }
+                                    item.isPinned || item.isCached || item.relPath in cachedDirPaths
                                 } else {
                                     item.isCached || item.isPinned
                                 }
@@ -1356,13 +1410,23 @@ private fun ValiseApp(
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             verticalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            Image(
-                                                painter = painterResource(id = R.drawable.ic_valise_mark),
-                                                contentDescription = null,
-                                                modifier = Modifier.size(44.dp).alpha(0.75f)
-                                            )
+                                            if (!initialLoaded || syncing) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(28.dp),
+                                                    strokeWidth = 2.5.dp,
+                                                    color = Accent
+                                                )
+                                            } else {
+                                                Image(
+                                                    painter = painterResource(id = R.drawable.ic_valise_mark),
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(44.dp).alpha(0.75f)
+                                                )
+                                            }
                                             Text(
                                                 when {
+                                                    !initialLoaded -> "Opening your vault…"
+                                                    syncing -> "Syncing your vault…"
                                                     searchQuery.isNotBlank() -> "No matching files"
                                                     offlineOnly -> "No files kept on this phone here"
                                                     trustedPeers.isEmpty() -> "Pair your computer or server"
@@ -1374,6 +1438,8 @@ private fun ValiseApp(
                                             )
                                             Text(
                                                 when {
+                                                    !initialLoaded -> "Unlocking encrypted catalog"
+                                                    syncing -> "Fetching file catalog over Wi-Fi"
                                                     offlineOnly -> "Tap All files or turn on Keep on device."
                                                     trustedPeers.isEmpty() -> "Open Pairing to connect on Wi-Fi or Direct Connect."
                                                     else -> "Pull down to sync, or tap + to add files and folders."
@@ -1381,7 +1447,7 @@ private fun ValiseApp(
                                                 fontSize = 13.sp,
                                                 color = TextSub
                                             )
-                                            if (trustedPeers.isEmpty() && !offlineOnly) {
+                                            if (initialLoaded && !syncing && trustedPeers.isEmpty() && !offlineOnly) {
                                                 Spacer(Modifier.height(6.dp))
                                                 Button(onClick = { selectedTab = 1 }) { Text("Go to Pairing") }
                                             }
@@ -2650,15 +2716,6 @@ private fun ValiseApp(
 
     // === SETTINGS MODAL SHEET (Appearance, Storage & Cache, Security, Activity, About) ===
     if (showSettingsSheet) {
-        val totalCatalogFiles = remember(driveItems, events, showSettingsSheet) {
-            store.listFiles(DEFAULT_VAULT_ID).count { !it.deleted && !it.isDirEntry() }
-        }
-        val (cachedCount, cachedBytes) = remember(driveItems, events, showSettingsSheet) {
-            syncEngine.cachedStorageSummary()
-        }
-        val pinnedCount = remember(driveItems, events, showSettingsSheet) {
-            store.listPinnedPaths().size
-        }
         ValiseSettingsSheet(
             totalCatalogFiles = totalCatalogFiles,
             cachedCount = cachedCount,
@@ -2694,9 +2751,11 @@ private fun ValiseApp(
             hardwareStorage = fileCrypto.hardwareBacked,
             events = events,
             onClearUnpinnedCache = {
-                val freed = syncEngine.clearUnpinnedCache()
-                refreshUi()
-                showToast("Cleared $freed unpinned cached ${if (freed == 1) "file" else "files"}")
+                scope.launch {
+                    val freed = withContext(Dispatchers.IO) { syncEngine.clearUnpinnedCache() }
+                    refreshUi()
+                    showToast("Cleared $freed unpinned cached ${if (freed == 1) "file" else "files"}")
+                }
             },
             onDismiss = { showSettingsSheet = false }
         )

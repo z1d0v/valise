@@ -84,6 +84,12 @@ public:
     Q_INVOKABLE void createFolder(const QString &name);
     Q_INVOKABLE void pickAndImportFiles();
     Q_INVOKABLE void pickAndImportFolder();
+    Q_INVOKABLE void importFolderPath(const QString &dirPath);
+    Q_INVOKABLE QVariantList listLocalPlaces() const;
+    Q_INVOKABLE QVariantList listLocalSubdirs(const QString &dirPath, bool showHidden = false) const;
+    Q_INVOKABLE QString parentDir(const QString &dirPath) const;
+    Q_INVOKABLE QString dirBaseName(const QString &dirPath) const;
+    Q_INVOKABLE QString homePath() const;
     Q_INVOKABLE void importUrls(const QVariantList &urls);
     Q_INVOKABLE void importFolderUrl(const QString &urlStr);
     Q_INVOKABLE void deleteFile(const QString &relPath);
@@ -138,6 +144,7 @@ private:
     QTimer m_countdownTimer;
     QTimer m_toastTimer;
     bool m_triedAutoStart = false;
+    int m_failedPolls = 0;
     qint64 m_discoverableDeadlineMs = 0;
     int m_pollCount = 0;
 
