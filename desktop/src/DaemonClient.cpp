@@ -5,7 +5,6 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
@@ -276,31 +275,37 @@ void DaemonClient::createFolder(const QString &name) {
 }
 
 void DaemonClient::pickAndImportFiles() {
-    const QStringList files = QFileDialog::getOpenFileNames(
-        nullptr,
+    m_picker.openFiles(
         QStringLiteral("Include Files in Valise"),
-        QDir::homePath());
-    if (files.isEmpty()) return;
-    postJson(QStringLiteral("/api/files/import"),
-             {{QStringLiteral("target_dir"), m_currentPath},
-              {QStringLiteral("source_paths"), files}},
-             QStringLiteral("Added ") + QString::number(files.size()) +
-                 (files.size() == 1 ? QStringLiteral(" file") : QStringLiteral(" files")),
-             true);
+        QDir::homePath(),
+        true,
+        [this](const QStringList &files) {
+            if (files.isEmpty()) return;
+            postJson(QStringLiteral("/api/files/import"),
+                     {{QStringLiteral("target_dir"), m_currentPath},
+                      {QStringLiteral("source_paths"), files}},
+                     QStringLiteral("Added ") + QString::number(files.size()) +
+                         (files.size() == 1 ? QStringLiteral(" file") : QStringLiteral(" files")),
+                     true);
+        });
 }
 
 void DaemonClient::pickAndImportFolder() {
-    const QString dir = QFileDialog::getExistingDirectory(
-        nullptr,
+    m_picker.openFolders(
         QStringLiteral("Include Folder in Valise"),
         QDir::homePath(),
-        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
-    if (dir.isEmpty()) return;
-    postJson(QStringLiteral("/api/files/import"),
-             {{QStringLiteral("target_dir"), m_currentPath},
-              {QStringLiteral("source_paths"), QStringList{dir}}},
-             QStringLiteral("Included folder ") + QFileInfo(dir).fileName(),
-             true);
+        true,
+        [this](const QStringList &dirs) {
+            if (dirs.isEmpty()) return;
+            const QString hint = dirs.size() == 1
+                ? (QStringLiteral("Included folder ") + QFileInfo(dirs.first()).fileName())
+                : (QStringLiteral("Included ") + QString::number(dirs.size()) + QStringLiteral(" folders"));
+            postJson(QStringLiteral("/api/files/import"),
+                     {{QStringLiteral("target_dir"), m_currentPath},
+                      {QStringLiteral("source_paths"), dirs}},
+                     hint,
+                     true);
+        });
 }
 
 void DaemonClient::importUrls(const QVariantList &urls) {

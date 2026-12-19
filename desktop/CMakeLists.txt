@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Quick QuickControls2 Network Gui Svg Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Quick QuickControls2 Network Gui Svg Widgets DBus)
 
 qt_standard_project_setup(REQUIRES 6.5)
 qt_policy(SET QTP0004 NEW)
@@ -18,6 +18,8 @@ qt_add_executable(valise-desktop
     src/ThemeBridge.cpp
     src/DaemonClient.h
     src/DaemonClient.cpp
+    src/PortalFilePicker.h
+    src/PortalFilePicker.cpp
     src/QrCodeItem.h
     src/QrCodeItem.cpp
 )
@@ -40,4 +42,5 @@ target_link_libraries(valise-desktop PRIVATE
     Qt6::Gui
     Qt6::Svg
     Qt6::Widgets
+    Qt6::DBus
 )

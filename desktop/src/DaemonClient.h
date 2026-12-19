@@ -6,6 +6,8 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include "PortalFilePicker.h"
+
 class DaemonClient : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool connected READ connected NOTIFY stateChanged)
@@ -118,6 +120,7 @@ private:
 
     QString m_apiBase;
     QNetworkAccessManager m_nam;
+    PortalFilePicker m_picker{this};
     QTimer m_pollTimer;
     QTimer m_countdownTimer;
     QTimer m_toastTimer;
