@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::crypto::format_device_id;
-use crate::daemon::DaemonHandle;
+use crate::daemon::{DaemonHandle, SyncHealth};
 use crate::mdns::list_local_ipv4_interfaces;
 use crate::scanner::{
     create_drive_dir, delete_drive_item, empty_trash, import_into_drive, list_conflicts,
@@ -109,6 +109,7 @@ struct StatusResponse {
     pair_qr_payload: String,
     local_ips: Vec<String>,
     progress: TransferProgress,
+    sync_health: SyncHealth,
     folders: Vec<crate::state::FolderRecord>,
     trusted_peers: Vec<crate::state::TrustedPeer>,
     discovered_peers: Vec<crate::mdns::DiscoveredPeer>,
@@ -261,6 +262,7 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                 match create_drive_dir(&root, &req.rel_path) {
                     Ok(created) => {
                         daemon.rescan_all_folders();
+                        daemon.trigger_mesh_relay();
                         send_json(&mut stream, 200, json!({ "ok": true, "rel_path": created })).await?
                     }
                     Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
@@ -274,6 +276,7 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                 match import_into_drive(&root, &req.target_dir, &req.source_paths) {
                     Ok(count) => {
                         daemon.rescan_all_folders();
+                        daemon.trigger_mesh_relay();
                         send_json(&mut stream, 200, json!({ "ok": true, "imported": count })).await?
                     }
                     Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
@@ -287,6 +290,7 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                 match delete_drive_item(&root, &req.rel_path) {
                     Ok(()) => {
                         daemon.rescan_all_folders();
+                        daemon.trigger_mesh_relay();
                         send_json(&mut stream, 200, json!({ "ok": true })).await?
                     }
                     Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
@@ -544,6 +548,7 @@ fn build_status(daemon: &DaemonHandle) -> StatusResponse {
         pair_qr_payload,
         local_ips,
         progress: daemon.current_progress(),
+        sync_health: daemon.sync_health(),
         folders,
         trusted_peers,
         discovered_peers,

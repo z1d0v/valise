@@ -15,6 +15,7 @@ pub struct ScanStats {
     pub scanned: usize,
     pub added_or_updated: usize,
     pub deleted: usize,
+    pub changed_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,6 +425,7 @@ pub fn scan_folder(db: &StateDb, folder: &FolderRecord, device_id: &str) -> Resu
             };
             db.upsert_file(&record)?;
             stats.added_or_updated += 1;
+            stats.changed_paths.push(rel_path);
             continue;
         }
 
@@ -466,6 +468,7 @@ pub fn scan_folder(db: &StateDb, folder: &FolderRecord, device_id: &str) -> Resu
         };
         db.upsert_file(&record)?;
         stats.added_or_updated += 1;
+        stats.changed_paths.push(rel_path);
     }
 
     for (rel_path, prev) in existing {

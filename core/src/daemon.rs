@@ -1,7 +1,8 @@
 use anyhow::Result;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -20,6 +21,15 @@ use crate::watcher::spawn_folder_watcher;
 use crate::wifi_direct::WifiDirectManager;
 use crate::{DEFAULT_VAULT_ID, DISCOVERABLE_WINDOW_SECS, PAIRING_WINDOW_SECS};
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncHealth {
+    pub state: String, // "unpaired" | "offline" | "syncing" | "pending" | "synced"
+    pub synced_peers: usize,
+    pub total_peers: usize,
+    pub pending_paths: Vec<String>,
+    pub last_sync_ms: i64,
+}
+
 pub struct DaemonHandle {
     pub identity: Arc<DeviceIdentity>,
     pub device_name: String,
@@ -31,6 +41,11 @@ pub struct DaemonHandle {
     pub progress: ProgressHandle,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
     relay_tx: RwLock<Option<mpsc::UnboundedSender<()>>>,
+    local_rev: AtomicU64,
+    peer_synced_rev: RwLock<HashMap<String, u64>>,
+    pending_paths: RwLock<HashMap<String, u64>>,
+    syncing_active: AtomicBool,
+    last_sync_ok_ms: AtomicI64,
     pairing_until_ms: AtomicI64,
     discoverable_until_ms: AtomicI64,
     always_discoverable: AtomicBool,
@@ -77,17 +92,148 @@ impl DaemonHandle {
             progress: new_progress_handle(),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             relay_tx: RwLock::new(None),
+            local_rev: AtomicU64::new(0),
+            peer_synced_rev: RwLock::new(HashMap::new()),
+            pending_paths: RwLock::new(HashMap::new()),
+            syncing_active: AtomicBool::new(false),
+            last_sync_ok_ms: AtomicI64::new(0),
             pairing_until_ms: AtomicI64::new(0),
             discoverable_until_ms: AtomicI64::new(0),
             always_discoverable: AtomicBool::new(false),
         }))
     }
 
-    fn trigger_mesh_relay(&self) {
+    pub fn trigger_mesh_relay(&self) {
         if let Ok(guard) = self.relay_tx.read() {
             if let Some(ref tx) = *guard {
                 let _ = tx.send(());
             }
+        }
+    }
+
+    fn note_local_changes(&self, changed_paths: &[String], had_deletes: bool) {
+        if changed_paths.is_empty() && !had_deletes {
+            return;
+        }
+        let trusted_count = self.db.list_trusted_peers().map(|v| v.len()).unwrap_or(0);
+        if trusted_count == 0 {
+            return;
+        }
+        let rev = self.local_rev.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut map) = self.pending_paths.write() {
+            for rel in changed_paths {
+                let clean = rel.trim_matches('/');
+                if clean.is_empty() {
+                    continue;
+                }
+                map.insert(clean.to_string(), rev);
+                // Mark ancestor folders pending too so root view reflects nested uploads
+                let mut cur = clean;
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    if parent.is_empty() {
+                        break;
+                    }
+                    map.insert(parent.to_string(), rev);
+                    cur = parent;
+                }
+            }
+        }
+    }
+
+    fn note_peer_synced(&self, summary: &SessionSummary) {
+        if !summary.trusted {
+            return;
+        }
+        let trusted = self.db.list_trusted_peers().unwrap_or_default();
+        let target_rev = if (summary.files_pulled > 0 || summary.files_deleted > 0) && trusted.len() > 1 {
+            self.local_rev.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            self.local_rev.load(Ordering::SeqCst)
+        };
+        if let Ok(mut revs) = self.peer_synced_rev.write() {
+            revs.insert(summary.peer_id.clone(), target_rev);
+            let min_rev = if trusted.is_empty() {
+                target_rev
+            } else {
+                trusted
+                    .iter()
+                    .map(|p| revs.get(&p.device_id).copied().unwrap_or(0))
+                    .min()
+                    .unwrap_or(0)
+            };
+            let all_synced = !trusted.is_empty()
+                && trusted
+                    .iter()
+                    .all(|p| revs.get(&p.device_id).copied().map(|r| r >= target_rev).unwrap_or(false));
+            if let Ok(mut pending) = self.pending_paths.write() {
+                if all_synced {
+                    pending.clear();
+                } else {
+                    pending.retain(|_, r| *r > min_rev);
+                }
+            }
+        }
+        self.last_sync_ok_ms.store(now_ms(), Ordering::SeqCst);
+    }
+
+    pub fn sync_health(&self) -> SyncHealth {
+        let trusted = self.db.list_trusted_peers().unwrap_or_default();
+        let total_peers = trusted.len();
+        let last_sync_ms = self.last_sync_ok_ms.load(Ordering::SeqCst);
+        if total_peers == 0 {
+            return SyncHealth {
+                state: "unpaired".into(),
+                synced_peers: 0,
+                total_peers: 0,
+                pending_paths: Vec::new(),
+                last_sync_ms,
+            };
+        }
+
+        let local_rev = self.local_rev.load(Ordering::SeqCst);
+        let synced_peers = self
+            .peer_synced_rev
+            .read()
+            .map(|revs| {
+                trusted
+                    .iter()
+                    .filter(|p| {
+                        revs.get(&p.device_id)
+                            .copied()
+                            .map(|r| r >= local_rev)
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+
+        let mut pending_paths: Vec<String> = self
+            .pending_paths
+            .read()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        pending_paths.sort();
+
+        let actively_syncing =
+            self.syncing_active.load(Ordering::SeqCst) || self.current_progress().active;
+        let state = if actively_syncing {
+            "syncing"
+        } else if local_rev > 0 && synced_peers < total_peers {
+            "pending"
+        } else if synced_peers == total_peers && last_sync_ms > 0 {
+            "synced"
+        } else if synced_peers > 0 && synced_peers < total_peers {
+            "pending"
+        } else {
+            "offline"
+        };
+
+        SyncHealth {
+            state: state.into(),
+            synced_peers,
+            total_peers,
+            pending_paths,
+            last_sync_ms,
         }
     }
 
@@ -221,8 +367,15 @@ impl DaemonHandle {
     pub fn rescan_all_folders(&self) {
         if let Ok(folders) = self.db.list_folders() {
             for f in folders.into_iter().filter(|f| f.enabled) {
-                if let Err(e) = scan_folder(&self.db, &f, &self.identity.device_id) {
-                    tracing::warn!("scan error on {}: {e}", f.folder_id);
+                match scan_folder(&self.db, &f, &self.identity.device_id) {
+                    Ok(stats) => {
+                        if stats.added_or_updated > 0 || stats.deleted > 0 {
+                            self.note_local_changes(&stats.changed_paths, stats.deleted > 0);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("scan error on {}: {e}", f.folder_id);
+                    }
                 }
             }
         }
@@ -231,6 +384,7 @@ impl DaemonHandle {
     pub async fn sync_addr(&self, addr: &str, trust_now: bool) -> Result<SessionSummary> {
         let _guard = self.sync_lock.lock().await;
         self.rescan_all_folders();
+        self.syncing_active.store(true, Ordering::SeqCst);
         let res = sync_with_peer_progress(
             addr,
             &self.identity,
@@ -239,11 +393,16 @@ impl DaemonHandle {
             trust_now,
             Some(self.progress.clone()),
         )
-        .await?;
-        if res.trusted && (res.files_pulled > 0 || res.files_deleted > 0) {
-            self.trigger_mesh_relay();
+        .await;
+        self.syncing_active.store(false, Ordering::SeqCst);
+        let summary = res?;
+        if summary.trusted {
+            self.note_peer_synced(&summary);
+            if summary.files_pulled > 0 || summary.files_deleted > 0 {
+                self.trigger_mesh_relay();
+            }
         }
-        Ok(res)
+        Ok(summary)
     }
 
     pub async fn approve_pending(&self, device_id: &str) -> Result<Option<TrustedPeer>> {
@@ -283,7 +442,8 @@ impl DaemonHandle {
             if let Some(addr) = self.resolve_peer_addr(peer, &discovered_map) {
                 let _guard = self.sync_lock.lock().await;
                 self.rescan_all_folders();
-                if let Ok(res) = sync_with_peer_progress(
+                self.syncing_active.store(true, Ordering::SeqCst);
+                let res = sync_with_peer_progress(
                     &addr,
                     &self.identity,
                     &self.device_name,
@@ -291,9 +451,11 @@ impl DaemonHandle {
                     false,
                     Some(self.progress.clone()),
                 )
-                .await
-                {
+                .await;
+                self.syncing_active.store(false, Ordering::SeqCst);
+                if let Ok(res) = res {
                     if res.trusted {
+                        self.note_peer_synced(&res);
                         synced += 1;
                         if res.files_pulled > 0 || res.files_deleted > 0 {
                             pulled_any = true;
@@ -333,7 +495,8 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                 let _guard = d.sync_lock.lock().await;
                 d.rescan_all_folders();
                 let pairing = d.is_pairing_open();
-                match handle_incoming_session_with_progress(
+                d.syncing_active.store(true, Ordering::SeqCst);
+                let res = handle_incoming_session_with_progress(
                     stream,
                     &d.identity,
                     &d.device_name,
@@ -341,11 +504,15 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                     pairing,
                     Some(d.progress.clone()),
                 )
-                .await
-                {
+                .await;
+                d.syncing_active.store(false, Ordering::SeqCst);
+                match res {
                     Ok(summary) => {
-                        if summary.trusted && (summary.files_pulled > 0 || summary.files_deleted > 0) {
-                            d.trigger_mesh_relay();
+                        if summary.trusted {
+                            d.note_peer_synced(&summary);
+                            if summary.files_pulled > 0 || summary.files_deleted > 0 {
+                                d.trigger_mesh_relay();
+                            }
                         }
                     }
                     Err(e) => {
@@ -429,7 +596,8 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                     if instant_push || sync_daemon.identity.device_id < peer.device_id {
                         let _guard = sync_daemon.sync_lock.lock().await;
                         sync_daemon.rescan_all_folders();
-                        let _ = sync_with_peer_progress(
+                        sync_daemon.syncing_active.store(true, Ordering::SeqCst);
+                        let res = sync_with_peer_progress(
                             &addr,
                             &sync_daemon.identity,
                             &sync_daemon.device_name,
@@ -438,9 +606,24 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                             Some(sync_daemon.progress.clone()),
                         )
                         .await;
+                        sync_daemon.syncing_active.store(false, Ordering::SeqCst);
+                        if let Ok(summary) = res {
+                            if summary.trusted {
+                                sync_daemon.note_peer_synced(&summary);
+                            }
+                        }
                     }
                 }
             }
+        }
+    });
+
+    // Run one initial sync pass shortly after boot so desktop status dot reflects live peer state immediately
+    let boot_daemon = daemon.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        if !boot_daemon.db.list_trusted_peers().unwrap_or_default().is_empty() {
+            boot_daemon.trigger_mesh_relay();
         }
     });
 

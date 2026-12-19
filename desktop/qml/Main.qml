@@ -340,6 +340,53 @@ ApplicationWindow {
                         color: Theme.border
                     }
 
+                    // Whisper-thin 2px animated gold sync bar along header bottom while transferring
+                    Item {
+                        id: headerSyncTrack
+                        readonly property bool active: !!Daemon.progress.active || (Daemon.syncHealth.state || "") === "syncing"
+                        readonly property double bytesTotal: Number(Daemon.progress.bytes_total || 0)
+                        readonly property double bytesDone: Number(Daemon.progress.bytes_done || 0)
+                        readonly property bool determinate: bytesTotal > 0 && bytesDone >= 0
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 2
+                        clip: true
+                        opacity: active ? 1.0 : 0.0
+                        Behavior on opacity { NumberAnimation { duration: 220 } }
+
+                        Rectangle {
+                            anchors.fill: parent
+                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
+                        }
+
+                        // Determinate fill when byte counts are known
+                        Rectangle {
+                            visible: headerSyncTrack.determinate
+                            height: parent.height
+                            width: Math.max(24, parent.width * Math.min(1.0, headerSyncTrack.bytesDone / Math.max(1, headerSyncTrack.bytesTotal)))
+                            color: Theme.accent
+                            Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+                        }
+
+                        // Indeterminate calm champagne sweep while scanning / negotiating
+                        Rectangle {
+                            id: sweepBar
+                            visible: !headerSyncTrack.determinate && headerSyncTrack.active
+                            width: Math.max(80, parent.width * 0.28)
+                            height: parent.height
+                            radius: 1
+                            color: Theme.accent
+                            property real progressPos: 0.0
+                            x: (parent.width + width) * progressPos - width
+                            SequentialAnimation on progressPos {
+                                running: sweepBar.visible
+                                loops: Animation.Infinite
+                                NumberAnimation { from: 0.0; to: 1.0; duration: 1150; easing.type: Easing.InOutSine }
+                            }
+                        }
+                    }
+
                     ColumnLayout {
                         id: filesToolbarCol
                         anchors.fill: parent
@@ -382,6 +429,73 @@ ApplicationWindow {
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: Daemon.browsePath("")
                                         }
+                                    }
+
+                                    // Matching 3-state live sync status dot (Green / Pulsing Amber / Muted)
+                                    Item {
+                                        id: headerStatusDot
+                                        visible: Daemon.currentPath.length === 0
+                                        width: 18
+                                        height: 18
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        readonly property string healthState: Daemon.syncHealth.state || (Daemon.trustedPeers.length === 0 ? "unpaired" : "offline")
+                                        readonly property int syncedCount: Number(Daemon.syncHealth.synced_peers || 0)
+                                        readonly property int totalCount: Number(Daemon.syncHealth.total_peers || Daemon.trustedPeers.length)
+                                        readonly property bool isSyncing: healthState === "syncing" || !!Daemon.progress.active
+                                        readonly property bool isPending: healthState === "pending"
+                                        readonly property bool isSynced: healthState === "synced"
+                                        readonly property color amberColor: Theme.isDark ? "#E59A38" : "#C87414"
+
+                                        Rectangle {
+                                            id: dotCircle
+                                            anchors.centerIn: parent
+                                            width: 8
+                                            height: 8
+                                            radius: 4
+                                            color: (headerStatusDot.isSyncing || headerStatusDot.isPending)
+                                                   ? headerStatusDot.amberColor
+                                                   : (headerStatusDot.isSynced
+                                                      ? Theme.success
+                                                      : Qt.rgba(Theme.muted.r, Theme.muted.g, Theme.muted.b, 0.48))
+                                            Behavior on color { ColorAnimation { duration: 240 } }
+
+                                            SequentialAnimation on opacity {
+                                                running: headerStatusDot.isSyncing
+                                                loops: Animation.Infinite
+                                                NumberAnimation { from: 1.0; to: 0.32; duration: 650; easing.type: Easing.InOutSine }
+                                                NumberAnimation { from: 0.32; to: 1.0; duration: 650; easing.type: Easing.InOutSine }
+                                                onRunningChanged: if (!running) dotCircle.opacity = 1.0
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: dotArea
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (Daemon.trustedPeers.length === 0) {
+                                                    root.currentTab = 2;
+                                                } else if (!headerStatusDot.isSyncing) {
+                                                    Daemon.syncNow();
+                                                }
+                                            }
+                                        }
+
+                                        ToolTip.visible: dotArea.containsMouse
+                                        ToolTip.delay: 180
+                                        ToolTip.text: headerStatusDot.isSyncing
+                                                      ? ("Syncing" + (Daemon.progress.current_file ? (" " + Daemon.progress.current_file) : "")
+                                                         + (Number(Daemon.progress.speed_bps || 0) > 0
+                                                            ? (" · " + Daemon.formatBytes(Daemon.progress.speed_bps) + "/s")
+                                                            : "…"))
+                                                      : headerStatusDot.isPending
+                                                        ? ("Waiting to sync (" + headerStatusDot.syncedCount + "/" + headerStatusDot.totalCount + " devices up to date) — click to sync")
+                                                        : headerStatusDot.isSynced
+                                                          ? ("Synced across " + (headerStatusDot.totalCount === 1 ? "paired device" : ("all " + headerStatusDot.totalCount + " devices")))
+                                                          : Daemon.trustedPeers.length === 0
+                                                            ? "No paired devices yet — open Pairing"
+                                                            : "Offline · Click to sync when devices are on Wi-Fi"
                                     }
                                     Repeater {
                                         model: Daemon.currentPath.length > 0 ? Daemon.currentPath.split("/") : []
@@ -662,10 +776,17 @@ ApplicationWindow {
                     delegate: Rectangle {
                         id: fileRow
                         required property var modelData
-                        readonly property bool rowHovered: rowHover.hovered || openBtn.hovered || delBtn.hovered
+                        readonly property bool rowHovered: rowHover.hovered || (openBtn.visible && openBtn.hovered) || delBtn.hovered
+                        readonly property bool itemPending: Daemon.pendingPaths.indexOf(modelData.rel_path) >= 0
+                        readonly property bool syncInFlight: !!Daemon.progress.active || (Daemon.syncHealth.state || "") === "syncing"
                         width: fileList.width
                         height: 48
-                        color: rowHovered ? Theme.surfaceAlt : "transparent"
+                        color: rowHovered
+                               ? Theme.surfaceAlt
+                               : (itemPending
+                                  ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.065)
+                                  : "transparent")
+                        Behavior on color { ColorAnimation { duration: 280 } }
 
                         HoverHandler {
                             id: rowHover
@@ -729,15 +850,46 @@ ApplicationWindow {
                                 }
                             }
 
-                            // Name
-                            Text {
-                                text: modelData.name
-                                color: Theme.foreground
-                                font.pixelSize: 14
-                                font.weight: modelData.is_dir ? Font.Medium : Font.Normal
-                                elide: Text.ElideRight
+                            // Name + subtle pending-sync amber indicator (fades away once all peers catch up)
+                            RowLayout {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 60
+                                spacing: 8
+                                Text {
+                                    text: modelData.name
+                                    color: Theme.foreground
+                                    font.pixelSize: 14
+                                    font.weight: modelData.is_dir ? Font.Medium : Font.Normal
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    Layout.maximumWidth: implicitWidth
+                                }
+                                Rectangle {
+                                    id: rowPendingDot
+                                    visible: fileRow.itemPending
+                                    width: 6
+                                    height: 6
+                                    radius: 3
+                                    color: Theme.isDark ? "#E59A38" : "#C87414"
+                                    SequentialAnimation on opacity {
+                                        running: fileRow.itemPending && fileRow.syncInFlight
+                                        loops: Animation.Infinite
+                                        NumberAnimation { from: 1.0; to: 0.28; duration: 600; easing.type: Easing.InOutSine }
+                                        NumberAnimation { from: 0.28; to: 1.0; duration: 600; easing.type: Easing.InOutSine }
+                                        onRunningChanged: if (!running) rowPendingDot.opacity = 1.0
+                                    }
+                                    MouseArea {
+                                        id: rowPendingArea
+                                        anchors.fill: parent
+                                        anchors.margins: -5
+                                        hoverEnabled: true
+                                        acceptedButtons: Qt.NoButton
+                                    }
+                                    ToolTip.visible: rowPendingArea.containsMouse
+                                    ToolTip.text: fileRow.syncInFlight ? "Syncing to paired devices…" : "Waiting to sync to paired devices"
+                                }
+                                Item { Layout.fillWidth: true }
                             }
 
                             // Modified Date (auto-hides on narrow tiled splits)
@@ -759,20 +911,26 @@ ApplicationWindow {
                                 Layout.preferredWidth: mainStack.hideModifiedCol ? 68 : 90
                             }
 
-                            // Hover-only subtle actions (stays visible while approaching & hovering buttons!)
+                            // Hover-only subtle actions (folders open inside Valise on row click; only files show external Open)
                             RowLayout {
                                 Layout.preferredWidth: 72
                                 spacing: 4
                                 opacity: fileRow.rowHovered ? 1.0 : 0.0
                                 Behavior on opacity { NumberAnimation { duration: 110 } }
 
+                                Item {
+                                    visible: !!modelData.is_dir
+                                    implicitWidth: 32
+                                    implicitHeight: 32
+                                }
                                 ActionBtn {
                                     id: openBtn
+                                    visible: !modelData.is_dir
                                     subtle: true
                                     text: "↗"
                                     implicitWidth: 32
                                     ToolTip.visible: hovered
-                                    ToolTip.text: "Open"
+                                    ToolTip.text: "Open externally"
                                     onClicked: Daemon.openDriveItem(modelData.rel_path)
                                 }
                                 ActionBtn {

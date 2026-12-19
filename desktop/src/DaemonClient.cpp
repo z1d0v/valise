@@ -156,6 +156,17 @@ void DaemonClient::refresh() {
         m_wifiDirect = obj.value(QStringLiteral("wifi_direct")).toObject().toVariantMap();
         emit stateChanged();
 
+        const auto nextHealth = obj.value(QStringLiteral("sync_health")).toObject().toVariantMap();
+        QStringList nextPendingPaths;
+        for (const auto &v : obj.value(QStringLiteral("sync_health")).toObject().value(QStringLiteral("pending_paths")).toArray()) {
+            nextPendingPaths.append(v.toString());
+        }
+        if (nextHealth != m_syncHealth || nextPendingPaths != m_pendingPaths) {
+            m_syncHealth = nextHealth;
+            m_pendingPaths = nextPendingPaths;
+            emit syncHealthChanged();
+        }
+
         bool needFilesRefresh = !wasConnected || (wasSyncing && !nowSyncing) || ((++m_pollCount % 2) == 0);
 
         // Only emit list change signals when content actually changed (prevents Repeater from destroying buttons mid-click!)

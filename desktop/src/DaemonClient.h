@@ -20,6 +20,8 @@ class DaemonClient : public QObject {
     Q_PROPERTY(int discoverableExpiresIn READ discoverableExpiresIn NOTIFY discoverableChanged)
     Q_PROPERTY(QStringList localIps READ localIps NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap progress READ progress NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap syncHealth READ syncHealth NOTIFY syncHealthChanged)
+    Q_PROPERTY(QStringList pendingPaths READ pendingPaths NOTIFY syncHealthChanged)
     Q_PROPERTY(QVariantList folders READ folders NOTIFY foldersChanged)
     Q_PROPERTY(QVariantList trustedPeers READ trustedPeers NOTIFY trustedPeersChanged)
     Q_PROPERTY(QVariantList discoveredPeers READ discoveredPeers NOTIFY discoveredPeersChanged)
@@ -49,6 +51,8 @@ public:
     int discoverableExpiresIn() const { return m_discoverableExpiresIn; }
     QStringList localIps() const { return m_localIps; }
     QVariantMap progress() const { return m_progress; }
+    QVariantMap syncHealth() const { return m_syncHealth; }
+    QStringList pendingPaths() const { return m_pendingPaths; }
     QVariantList folders() const { return m_folders; }
     QVariantList trustedPeers() const { return m_trustedPeers; }
     QVariantList discoveredPeers() const { return m_discoveredPeers; }
@@ -104,6 +108,7 @@ public:
 signals:
     void stateChanged();
     void discoverableChanged();
+    void syncHealthChanged();
     void foldersChanged();
     void trustedPeersChanged();
     void discoveredPeersChanged();
@@ -138,6 +143,8 @@ private:
     int m_discoverableExpiresIn = 0;
     QStringList m_localIps;
     QVariantMap m_progress;
+    QVariantMap m_syncHealth;
+    QStringList m_pendingPaths;
     QVariantList m_folders;
     QVariantList m_trustedPeers;
     QVariantList m_discoveredPeers;
