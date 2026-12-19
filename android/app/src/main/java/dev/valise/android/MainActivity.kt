@@ -7,20 +7,29 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
@@ -30,6 +39,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.DriveFolderUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
@@ -38,15 +48,18 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,9 +67,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
@@ -83,12 +98,17 @@ import dev.valise.android.sync.TransferProgress
 import dev.valise.android.sync.VaultStoreApi
 import dev.valise.android.ui.BiometricLockScreen
 import dev.valise.android.ui.DarkValisePalette
+import dev.valise.android.ui.DocumentViewerOverlay
 import dev.valise.android.ui.ImageViewerOverlay
 import dev.valise.android.ui.LightValisePalette
 import dev.valise.android.ui.ThemeMode
+import dev.valise.android.ui.ThumbnailCache
 import dev.valise.android.ui.ValiseColors
 import dev.valise.android.ui.ValiseTheme
 import dev.valise.android.ui.isImageFileName
+import dev.valise.android.ui.isPdfFileName
+import dev.valise.android.ui.isTextFileName
+import dev.valise.android.ui.rememberEncryptedThumbnail
 import dev.valise.android.ui.resolveIsDark
 import dev.valise.android.ui.triggerBiometricUnlock
 import kotlinx.coroutines.Dispatchers
@@ -123,6 +143,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var vaultDir: File
 
     private val lockedState = mutableStateOf(false)
+    private val incomingShareUris = mutableStateOf<List<Uri>>(emptyList())
+    private val incomingShareText = mutableStateOf<String?>(null)
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -132,6 +154,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         LocalStorageExporter.clearOpenTempCache(this)
+        handleIncomingShareIntent(intent)
         val dataDir = File(filesDir, "valise")
         vaultDir = File(filesDir, "vault").apply { mkdirs() }
         identity = DeviceIdentity.loadOrGenerateHardwareBacked(dataDir)
@@ -208,8 +231,56 @@ class MainActivity : ComponentActivity() {
                         onThemeModeChange = { next ->
                             themeMode = next
                             prefs.edit().putString("theme_mode", next.key).apply()
+                        },
+                        sharedUris = incomingShareUris.value,
+                        sharedText = incomingShareText.value,
+                        onClearShared = {
+                            incomingShareUris.value = emptyList()
+                            incomingShareText.value = null
                         }
                     )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) {
+                    incomingShareUris.value = listOf(uri)
+                    incomingShareText.value = null
+                } else {
+                    val txt = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+                    if (!txt.isNullOrEmpty()) {
+                        incomingShareText.value = txt
+                        incomingShareUris.value = emptyList()
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java) ?: emptyList()
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
+                }
+                if (uris.isNotEmpty()) {
+                    incomingShareUris.value = uris
+                    incomingShareText.value = null
                 }
             }
         }
@@ -220,6 +291,7 @@ class MainActivity : ComponentActivity() {
         LocalStorageExporter.clearOpenTempCache(this)
         val prefs = getSharedPreferences("valise_prefs", MODE_PRIVATE)
         if (prefs.getBoolean("app_lock_enabled", false)) {
+            ThumbnailCache.clear()
             lockedState.value = true
         }
     }
@@ -274,7 +346,17 @@ private fun iconForItem(item: DriveBrowserItem): Pair<ImageVector, Color> {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private enum class DriveSortField(val key: String, val label: String) {
+    NAME("name", "Name"),
+    MODIFIED("modified", "Modified"),
+    SIZE("size", "Size");
+
+    companion object {
+        fun fromKey(k: String?): DriveSortField = entries.firstOrNull { it.key == k } ?: NAME
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun ValiseApp(
     identity: DeviceIdentity,
@@ -285,11 +367,16 @@ private fun ValiseApp(
     discovery: LanDiscoveryManager,
     wifiDirect: WifiDirectController,
     themeMode: ThemeMode,
-    onThemeModeChange: (ThemeMode) -> Unit
+    onThemeModeChange: (ThemeMode) -> Unit,
+    sharedUris: List<Uri>,
+    sharedText: String?,
+    onClearShared: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val uiPrefs = remember { ctx.getSharedPreferences("valise_prefs", android.content.Context.MODE_PRIVATE) }
 
     val discoveredPeers by discovery.peers.collectAsState()
     val wfdState by wifiDirect.state.collectAsState()
@@ -300,6 +387,12 @@ private fun ValiseApp(
     var currentPath by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var gridMode by remember { mutableStateOf(uiPrefs.getBoolean("files_grid_mode", false)) }
+    var sortField by remember { mutableStateOf(DriveSortField.fromKey(uiPrefs.getString("files_sort_field", "name"))) }
+    var sortAsc by remember { mutableStateOf(uiPrefs.getBoolean("files_sort_asc", true)) }
+    var sortMenuOpen by remember { mutableStateOf(false) }
+    var offlineOnly by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     var driveItems by remember { mutableStateOf(syncEngine.browseDrive("", "")) }
     var trustedPeers by remember { mutableStateOf(store.listTrustedPeers()) }
@@ -310,9 +403,26 @@ private fun ValiseApp(
 
     var activeItemSheet by remember { mutableStateOf<DriveBrowserItem?>(null) }
     var viewingImageIndex by remember { mutableStateOf<Int?>(null) }
+    var viewingDocItem by remember { mutableStateOf<DriveBrowserItem?>(null) }
+    var pendingDeleteItems by remember { mutableStateOf<List<DriveBrowserItem>>(emptyList()) }
+    var renamingItem by remember { mutableStateOf<DriveBrowserItem?>(null) }
+    var movingItems by remember { mutableStateOf<List<DriveBrowserItem>>(emptyList()) }
     var showAddSheet by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var showManualIp by remember { mutableStateOf(false) }
+
+    // Clear selection when leaving folder or tab
+    LaunchedEffect(currentPath, selectedTab) {
+        selectedPaths = emptySet()
+    }
+
+    // Back gesture clears multi-select first, then navigates up folders naturally
+    BackHandler(enabled = selectedTab == 0 && selectedPaths.isNotEmpty()) {
+        selectedPaths = emptySet()
+    }
+    BackHandler(enabled = selectedTab == 0 && selectedPaths.isEmpty() && currentPath.isNotEmpty()) {
+        currentPath = currentPath.substringBeforeLast('/', "")
+    }
 
     // Stealth by default! Discoverable broadcasts _valise._tcp + listens on :47747 for 3 minutes.
     var discoverable by remember { mutableStateOf(false) }
@@ -538,7 +648,7 @@ private fun ValiseApp(
         containerColor = BgDark,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
-            if (selectedTab == 0) {
+            if (selectedTab == 0 && selectedPaths.isEmpty()) {
                 FloatingActionButton(
                     onClick = { showAddSheet = true },
                     containerColor = Accent,
@@ -604,198 +714,613 @@ private fun ValiseApp(
 
             when (selectedTab) {
                 // =============================================================
-                // TAB 0: FILES (PROTON DRIVE / DROPBOX CLEAN BROWSER)
+                // TAB 0: FILES (PROTON DRIVE × VALISE BROWSER)
                 // =============================================================
                 0 -> {
-                    // Clean Top Bar
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (currentPath.isNotEmpty()) {
-                            IconButton(
-                                onClick = {
-                                    currentPath = currentPath.substringBeforeLast('/', "")
+                    val displayedItems = remember(driveItems, offlineOnly, sortField, sortAsc) {
+                        val filtered = if (offlineOnly) {
+                            driveItems.filter { item ->
+                                if (item.isDir) {
+                                    item.isPinned || item.isCached || File(vaultDir, item.relPath).walkTopDown().any { it.isFile }
+                                } else {
+                                    item.isCached || item.isPinned
                                 }
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextMain)
-                            }
-                        }
-                        if (searchOpen) {
-                            OutlinedTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                placeholder = { Text("Search files", fontSize = 14.sp) },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                            IconButton(onClick = { searchOpen = false; searchQuery = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "Close search", tint = TextSub)
                             }
                         } else {
-                            if (currentPath.isEmpty()) {
-                                Image(
-                                    painter = painterResource(id = R.drawable.ic_launcher_fg),
-                                    contentDescription = "Valise",
-                                    modifier = Modifier.size(30.dp)
-                                )
-                                Spacer(Modifier.width(10.dp))
+                            driveItems
+                        }
+                        val baseComp: Comparator<DriveBrowserItem> = when (sortField) {
+                            DriveSortField.NAME -> compareBy { it.name.lowercase() }
+                            DriveSortField.MODIFIED -> compareBy { it.mtimeMs }
+                            DriveSortField.SIZE -> compareBy { it.size }
+                        }
+                        val orderedComp = if (sortAsc) baseComp else baseComp.reversed()
+                        filtered.sortedWith(compareByDescending<DriveBrowserItem> { it.isDir }.then(orderedComp))
+                    }
+
+                    fun openDriveItem(item: DriveBrowserItem) {
+                        if (item.isDir) {
+                            currentPath = item.relPath
+                            searchOpen = false
+                            searchQuery = ""
+                        } else if (isImageFileName(item.name)) {
+                            val imgs = displayedItems.filter { !it.isDir && isImageFileName(it.name) }
+                            val idx = imgs.indexOfFirst { it.relPath == item.relPath }.coerceAtLeast(0)
+                            viewingImageIndex = idx
+                        } else if (isPdfFileName(item.name) || isTextFileName(item.name)) {
+                            viewingDocItem = item
+                        } else {
+                            ensureFileCachedThen(item) { file ->
+                                runCatching { LocalStorageExporter.openCachedFile(ctx, file, fileCrypto) }
+                                    .onFailure { showToast("No app found to open ${item.name}") }
                             }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (currentPath.isEmpty()) "Files" else currentPath.substringAfterLast('/'),
-                                    fontSize = 25.sp,
-                                    letterSpacing = (-0.5).sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextMain,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                        }
+                    }
+
+                    fun toggleSelect(relPath: String) {
+                        selectedPaths = if (relPath in selectedPaths) selectedPaths - relPath else selectedPaths + relPath
+                    }
+
+                    // Top Bar: Contextual Multi-Select Bar OR Clean Files Header
+                    if (selectedPaths.isNotEmpty()) {
+                        val selectedItems = displayedItems.filter { it.relPath in selectedPaths }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(ValiseColors.GoldWash)
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(onClick = { selectedPaths = emptySet() }) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear selection", tint = TextMain)
+                            }
+                            Text(
+                                "${selectedPaths.size} selected",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextMain,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = {
+                                selectedPaths = if (selectedPaths.size == displayedItems.size) {
+                                    emptySet()
+                                } else {
+                                    displayedItems.map { it.relPath }.toSet()
+                                }
+                            }) {
+                                Icon(Icons.Default.SelectAll, contentDescription = "Select all", tint = Accent)
+                            }
+                            IconButton(onClick = {
+                                selectedItems.forEach { store.setPinned(it.relPath, true) }
+                                selectedPaths = emptySet()
+                                refreshUi()
+                                showToast("Pinned ${selectedItems.size} for offline access")
+                                syncAnyReachable(silent = true)
+                            }) {
+                                Icon(Icons.Default.OfflinePin, contentDescription = "Available offline", tint = OkGreen)
+                            }
+                            IconButton(onClick = {
+                                movingItems = selectedItems
+                                selectedPaths = emptySet()
+                            }) {
+                                Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = "Move", tint = TextMain)
+                            }
+                            if (selectedItems.any { !it.isDir }) {
+                                IconButton(onClick = {
+                                    val filesToExport = selectedItems.filter { !it.isDir && File(vaultDir, it.relPath).isFile }
+                                    selectedPaths = emptySet()
+                                    if (filesToExport.isEmpty()) {
+                                        showToast("Open or pin files first to cache before storing locally")
+                                    } else {
+                                        scope.launch {
+                                            val exported = withContext(Dispatchers.IO) {
+                                                var n = 0
+                                                for (it in filesToExport) {
+                                                    runCatching {
+                                                        LocalStorageExporter.storeLocally(ctx, File(vaultDir, it.relPath), it.relPath, fileCrypto)
+                                                        n++
+                                                    }
+                                                }
+                                                n
+                                            }
+                                            showToast("Saved $exported ${if (exported == 1) "file" else "files"} to Downloads/Valise")
+                                        }
+                                    }
+                                }) {
+                                    Icon(Icons.Default.Download, contentDescription = "Store locally", tint = Accent)
+                                }
+                            }
+                            IconButton(onClick = {
+                                pendingDeleteItems = selectedItems
+                                selectedPaths = emptySet()
+                            }) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = DangerRed)
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (currentPath.isNotEmpty()) {
+                                IconButton(
+                                    onClick = {
+                                        currentPath = currentPath.substringBeforeLast('/', "")
+                                    }
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextMain)
+                                }
+                            }
+                            if (searchOpen) {
+                                OutlinedTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    placeholder = { Text("Search files", fontSize = 14.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp)
                                 )
-                                if (currentPath.isNotEmpty()) {
+                                IconButton(onClick = { searchOpen = false; searchQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Close search", tint = TextSub)
+                                }
+                            } else {
+                                if (currentPath.isEmpty()) {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.ic_launcher_fg),
+                                        contentDescription = "Valise",
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        "Files / ${currentPath.replace("/", " / ")}",
-                                        fontSize = 11.sp,
-                                        color = TextSub,
+                                        text = if (currentPath.isEmpty()) "Files" else currentPath.substringAfterLast('/'),
+                                        fontSize = 25.sp,
+                                        letterSpacing = (-0.5).sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextMain,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    if (currentPath.isNotEmpty()) {
+                                        Text(
+                                            "Files / ${currentPath.replace("/", " / ")}",
+                                            fontSize = 11.sp,
+                                            color = TextSub,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { searchOpen = true }) {
+                                    Icon(Icons.Default.Search, contentDescription = "Search", tint = TextSub)
                                 }
                             }
-                            IconButton(onClick = { searchOpen = true }) {
-                                Icon(Icons.Default.Search, contentDescription = "Search", tint = TextSub)
+                        }
+                    }
+
+                    // Slim Utility Bar: Sort chip + All/Offline filter + List/Grid view toggle
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(SurfaceDark)
+                                    .border(1.dp, Hairline, RoundedCornerShape(10.dp))
+                                    .clickable { sortMenuOpen = true }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Sort,
+                                    contentDescription = "Sort",
+                                    tint = Accent,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    "${sortField.label} ${if (sortAsc) "↑" else "↓"}",
+                                    color = TextMain,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
                             }
+                            DropdownMenu(
+                                expanded = sortMenuOpen,
+                                onDismissRequest = { sortMenuOpen = false },
+                                containerColor = SurfaceDark
+                            ) {
+                                DriveSortField.entries.forEach { field ->
+                                    val active = sortField == field
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                "${field.label}${if (active) (if (sortAsc) " ↑" else " ↓") else ""}",
+                                                color = if (active) Accent else TextMain,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = {
+                                            if (sortField == field) {
+                                                sortAsc = !sortAsc
+                                            } else {
+                                                sortField = field
+                                                sortAsc = field == DriveSortField.NAME
+                                            }
+                                            uiPrefs.edit()
+                                                .putString("files_sort_field", sortField.key)
+                                                .putBoolean("files_sort_asc", sortAsc)
+                                                .apply()
+                                            sortMenuOpen = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Offline-only filter pill
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (offlineOnly) ValiseColors.GoldWash else SurfaceDark)
+                                .border(
+                                    1.dp,
+                                    if (offlineOnly) ValiseColors.BorderGold else Hairline,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { offlineOnly = !offlineOnly }
+                                .padding(horizontal = 11.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                if (offlineOnly) "Offline only" else "All files",
+                                color = if (offlineOnly) Accent else TextSub,
+                                fontSize = 12.sp,
+                                fontWeight = if (offlineOnly) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+
+                        Spacer(Modifier.weight(1f))
+
+                        // List <-> Grid view toggle
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceDark)
+                                .border(1.dp, Hairline, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    gridMode = !gridMode
+                                    uiPrefs.edit().putBoolean("files_grid_mode", gridMode).apply()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (gridMode) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
+                                contentDescription = if (gridMode) "List view" else "Grid view",
+                                tint = Accent,
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
 
                     HorizontalDivider(color = Hairline, thickness = 0.7.dp)
 
-                    if (driveItems.isEmpty()) {
-                        Box(
-                            modifier = Modifier.fillMaxSize().padding(32.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Icon(Icons.Default.Folder, contentDescription = null, tint = TextSub, modifier = Modifier.size(44.dp))
-                                Text(
-                                    if (searchQuery.isNotBlank()) "No matching files"
-                                    else if (trustedPeers.isEmpty()) "Pair your computer or server"
-                                    else "This folder is empty",
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = TextMain
-                                )
-                                Text(
-                                    if (trustedPeers.isEmpty()) "Open Pairing to connect on Wi-Fi or Direct Connect."
-                                    else "Tap + to add files or sync from your home devices.",
-                                    fontSize = 13.sp,
-                                    color = TextSub
-                                )
-                                if (trustedPeers.isEmpty()) {
-                                    Spacer(Modifier.height(6.dp))
-                                    Button(onClick = { selectedTab = 2 }) { Text("Go to Pairing") }
-                                }
-                            }
-                        }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 84.dp)
-                        ) {
-                            items(driveItems, key = { it.relPath }) { item ->
-                                val (icon, tint) = iconForItem(item)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (item.isDir) {
-                                                currentPath = item.relPath
-                                                searchOpen = false
-                                                searchQuery = ""
-                                            } else if (isImageFileName(item.name)) {
-                                                val imgs = driveItems.filter { !it.isDir && isImageFileName(it.name) }
-                                                val idx = imgs.indexOfFirst { it.relPath == item.relPath }.coerceAtLeast(0)
-                                                viewingImageIndex = idx
-                                            } else {
-                                                ensureFileCachedThen(item) { file ->
-                                                    runCatching { LocalStorageExporter.openCachedFile(ctx, file, fileCrypto) }
-                                                        .onFailure { showToast("No app found to open ${item.name}") }
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                    // Pull-to-refresh wrapping List / Grid / Empty state
+                    PullToRefreshBox(
+                        isRefreshing = syncing,
+                        onRefresh = { syncAnyReachable(silent = false) },
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (displayedItems.isEmpty()) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(32.dp)
+                            ) {
+                                item {
                                     Box(
-                                        modifier = Modifier
-                                            .size(42.dp)
-                                            .clip(RoundedCornerShape(11.dp))
-                                            .background(tint.copy(alpha = 0.14f)),
+                                        modifier = Modifier.fillParentMaxSize(),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
-                                    }
-
-                                    Spacer(Modifier.width(14.dp))
-
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            item.name,
-                                            fontSize = 15.sp,
-                                            fontWeight = if (item.isDir) FontWeight.Medium else FontWeight.Normal,
-                                            color = TextMain,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(Modifier.height(2.dp))
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            val meta = if (item.isDir) {
-                                                "${item.itemCount} ${if (item.itemCount == 1) "item" else "items"}"
-                                            } else {
-                                                listOf(fmtBytes(item.size), fmtDate(item.mtimeMs))
-                                                    .filter { it.isNotEmpty() }
-                                                    .joinToString(" • ")
+                                            Icon(Icons.Default.Folder, contentDescription = null, tint = TextSub, modifier = Modifier.size(44.dp))
+                                            Text(
+                                                when {
+                                                    searchQuery.isNotBlank() -> "No matching files"
+                                                    offlineOnly -> "No cached offline files here"
+                                                    trustedPeers.isEmpty() -> "Pair your computer or server"
+                                                    else -> "This folder is empty"
+                                                },
+                                                fontSize = 16.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = TextMain
+                                            )
+                                            Text(
+                                                when {
+                                                    offlineOnly -> "Tap All files or mark items Available offline."
+                                                    trustedPeers.isEmpty() -> "Open Pairing to connect on Wi-Fi or Direct Connect."
+                                                    else -> "Pull down to sync, or tap + to add files and folders."
+                                                },
+                                                fontSize = 13.sp,
+                                                color = TextSub
+                                            )
+                                            if (trustedPeers.isEmpty() && !offlineOnly) {
+                                                Spacer(Modifier.height(6.dp))
+                                                Button(onClick = { selectedTab = 2 }) { Text("Go to Pairing") }
                                             }
-                                            Text(meta, fontSize = 12.sp, color = TextSub)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (gridMode) {
+                            // 2-Column Visual Grid View with RAM-Only Image Thumbnails
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(2),
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 92.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                gridItems(displayedItems, key = { it.relPath }) { item ->
+                                    val (icon, tint) = iconForItem(item)
+                                    val selected = item.relPath in selectedPaths
+                                    val isImg = !item.isDir && isImageFileName(item.name)
+                                    val thumb = if (isImg) {
+                                        rememberEncryptedThumbnail(
+                                            file = File(vaultDir, item.relPath),
+                                            fileCrypto = fileCrypto,
+                                            isCached = item.isCached,
+                                            targetPx = 360
+                                        )
+                                    } else null
+
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(if (selected) ValiseColors.GoldWash else SurfaceDark)
+                                            .border(
+                                                width = if (selected) 1.5.dp else 1.dp,
+                                                color = if (selected) Accent else Hairline,
+                                                shape = RoundedCornerShape(14.dp)
+                                            )
+                                            .combinedClickable(
+                                                onClick = {
+                                                    if (selectedPaths.isNotEmpty()) toggleSelect(item.relPath)
+                                                    else openDriveItem(item)
+                                                },
+                                                onLongClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    toggleSelect(item.relPath)
+                                                }
+                                            )
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(118.dp)
+                                                .background(tint.copy(alpha = 0.10f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (thumb != null) {
+                                                Image(
+                                                    bitmap = thumb.asImageBitmap(),
+                                                    contentDescription = item.name,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            } else {
+                                                Icon(
+                                                    icon,
+                                                    contentDescription = null,
+                                                    tint = tint,
+                                                    modifier = Modifier.size(38.dp)
+                                                )
+                                            }
+                                            if (selected) {
+                                                Icon(
+                                                    Icons.Default.CheckCircle,
+                                                    contentDescription = "Selected",
+                                                    tint = Accent,
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopStart)
+                                                        .padding(8.dp)
+                                                        .size(22.dp)
+                                                        .clip(CircleShape)
+                                                        .background(ValiseColors.Bg)
+                                                )
+                                            }
                                             if (item.isPinned) {
                                                 Icon(
                                                     Icons.Default.OfflinePin,
-                                                    contentDescription = "Available offline",
+                                                    contentDescription = "Offline",
                                                     tint = OkGreen,
-                                                    modifier = Modifier.size(14.dp)
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(8.dp)
+                                                        .size(18.dp)
+                                                        .clip(CircleShape)
+                                                        .background(ValiseColors.Bg.copy(alpha = 0.78f))
+                                                        .padding(1.dp)
                                                 )
-                                            } else if (item.isCached && !item.isDir) {
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    item.name,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = if (item.isDir) FontWeight.SemiBold else FontWeight.Medium,
+                                                    color = TextMain,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    if (item.isDir) "${item.itemCount} ${if (item.itemCount == 1) "item" else "items"}"
+                                                    else fmtBytes(item.size),
+                                                    fontSize = 11.sp,
+                                                    color = TextSub,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { activeItemSheet = item },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
                                                 Icon(
-                                                    Icons.Default.CheckCircle,
-                                                    contentDescription = "Cached",
+                                                    Icons.Default.MoreVert,
+                                                    contentDescription = "Options",
                                                     tint = TextSub,
-                                                    modifier = Modifier.size(13.dp)
-                                                )
-                                            } else if (!item.isDir) {
-                                                Icon(
-                                                    Icons.Default.CloudQueue,
-                                                    contentDescription = "On device/server",
-                                                    tint = TextSub.copy(alpha = 0.6f),
-                                                    modifier = Modifier.size(13.dp)
+                                                    modifier = Modifier.size(18.dp)
                                                 )
                                             }
                                         }
                                     }
-
-                                    IconButton(onClick = { activeItemSheet = item }) {
-                                        Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = TextSub)
-                                    }
                                 }
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 72.dp, end = 16.dp),
-                                    color = Hairline.copy(alpha = 0.55f),
-                                    thickness = 0.5.dp
-                                )
+                            }
+                        } else {
+                            // Clean List View with RAM-Only Image Thumbnails & Long-Press Multi-Select
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(bottom = 84.dp)
+                            ) {
+                                items(displayedItems, key = { it.relPath }) { item ->
+                                    val (icon, tint) = iconForItem(item)
+                                    val selected = item.relPath in selectedPaths
+                                    val isImg = !item.isDir && isImageFileName(item.name)
+                                    val thumb = if (isImg) {
+                                        rememberEncryptedThumbnail(
+                                            file = File(vaultDir, item.relPath),
+                                            fileCrypto = fileCrypto,
+                                            isCached = item.isCached,
+                                            targetPx = 140
+                                        )
+                                    } else null
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (selected) ValiseColors.GoldWash else Color.Transparent)
+                                            .combinedClickable(
+                                                onClick = {
+                                                    if (selectedPaths.isNotEmpty()) toggleSelect(item.relPath)
+                                                    else openDriveItem(item)
+                                                },
+                                                onLongClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    toggleSelect(item.relPath)
+                                                }
+                                            )
+                                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .clip(RoundedCornerShape(11.dp))
+                                                .background(if (selected) Accent else tint.copy(alpha = 0.14f))
+                                                .border(
+                                                    width = if (thumb != null || selected) 1.dp else 0.dp,
+                                                    color = if (selected) Accent else Hairline,
+                                                    shape = RoundedCornerShape(11.dp)
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (selected) {
+                                                Icon(
+                                                    Icons.Default.CheckCircle,
+                                                    contentDescription = "Selected",
+                                                    tint = ValiseColors.OnGold,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                            } else if (thumb != null) {
+                                                Image(
+                                                    bitmap = thumb.asImageBitmap(),
+                                                    contentDescription = item.name,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            } else {
+                                                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+                                            }
+                                        }
+
+                                        Spacer(Modifier.width(14.dp))
+
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                item.name,
+                                                fontSize = 15.sp,
+                                                fontWeight = if (item.isDir) FontWeight.Medium else FontWeight.Normal,
+                                                color = TextMain,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(Modifier.height(2.dp))
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                val meta = if (item.isDir) {
+                                                    "${item.itemCount} ${if (item.itemCount == 1) "item" else "items"}"
+                                                } else {
+                                                    listOf(fmtBytes(item.size), fmtDate(item.mtimeMs))
+                                                        .filter { it.isNotEmpty() }
+                                                        .joinToString(" • ")
+                                                }
+                                                Text(meta, fontSize = 12.sp, color = TextSub)
+                                                if (item.isPinned) {
+                                                    Icon(
+                                                        Icons.Default.OfflinePin,
+                                                        contentDescription = "Available offline",
+                                                        tint = OkGreen,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                } else if (item.isCached && !item.isDir) {
+                                                    Icon(
+                                                        Icons.Default.CheckCircle,
+                                                        contentDescription = "Cached",
+                                                        tint = TextSub,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                } else if (!item.isDir) {
+                                                    Icon(
+                                                        Icons.Default.CloudQueue,
+                                                        contentDescription = "On device/server",
+                                                        tint = TextSub.copy(alpha = 0.6f),
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (selectedPaths.isEmpty()) {
+                                            IconButton(onClick = { activeItemSheet = item }) {
+                                                Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = TextSub)
+                                            }
+                                        }
+                                    }
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(start = 74.dp, end = 16.dp),
+                                        color = Hairline.copy(alpha = 0.55f),
+                                        thickness = 0.5.dp
+                                    )
+                                }
                             }
                         }
                     }
@@ -1383,12 +1908,18 @@ private fun ValiseApp(
 
     // === FULLSCREEN IN-APP IMAGE VIEWER (SWIPE + PINCH ZOOM — STAYS INSIDE VALISE!) ===
     viewingImageIndex?.let { startIdx ->
-        val folderImages = remember(driveItems) {
-            driveItems.filter { !it.isDir && isImageFileName(it.name) }
+        val folderImages = remember(driveItems, offlineOnly, sortField, sortAsc) {
+            val base = driveItems.filter { !it.isDir && isImageFileName(it.name) && (!offlineOnly || it.isCached || it.isPinned) }
+            val comp: Comparator<DriveBrowserItem> = when (sortField) {
+                DriveSortField.NAME -> compareBy { it.name.lowercase() }
+                DriveSortField.MODIFIED -> compareBy { it.mtimeMs }
+                DriveSortField.SIZE -> compareBy { it.size }
+            }
+            base.sortedWith(if (sortAsc) comp else comp.reversed())
         }
         ImageViewerOverlay(
             images = folderImages,
-            initialIndex = startIdx,
+            initialIndex = startIdx.coerceIn(0, (folderImages.size - 1).coerceAtLeast(0)),
             vaultDir = vaultDir,
             fileCrypto = fileCrypto,
             onClose = { viewingImageIndex = null },
@@ -1419,7 +1950,43 @@ private fun ValiseApp(
         )
     }
 
-    // === ITEM ACTION BOTTOM SHEET (Keep Offline / Store Locally / Share / Free Cache / Delete) ===
+    // === IN-APP PDF & TEXT/MARKDOWN VIEWER (STAYS INSIDE VALISE!) ===
+    viewingDocItem?.let { docItem ->
+        DocumentViewerOverlay(
+            item = docItem,
+            vaultDir = vaultDir,
+            fileCrypto = fileCrypto,
+            onClose = { viewingDocItem = null },
+            onRequestDownload = { target, onReady ->
+                ensureFileCachedThen(target) { onReady() }
+            },
+            onToggleOffline = { target, pinned ->
+                store.setPinned(target.relPath, pinned)
+                viewingDocItem = target.copy(isPinned = pinned)
+                refreshUi()
+                showToast(if (pinned) "Saved for offline viewing" else "Unpinned from offline")
+            },
+            onStoreLocally = { target ->
+                ensureFileCachedThen(target) { cached ->
+                    scope.launch {
+                        val saved = withContext(Dispatchers.IO) {
+                            runCatching { LocalStorageExporter.storeLocally(ctx, cached, target.relPath, fileCrypto) }
+                        }
+                        saved.onSuccess { dest -> showToast("Saved to $dest") }
+                            .onFailure { err -> showToast("Save failed: ${err.message}") }
+                    }
+                }
+            },
+            onShare = { target ->
+                ensureFileCachedThen(target) { cached ->
+                    LocalStorageExporter.shareCachedFile(ctx, cached, fileCrypto)
+                }
+            },
+            onToast = { showToast(it) }
+        )
+    }
+
+    // === ITEM ACTION BOTTOM SHEET (Keep Offline / Rename / Move / Store Locally / Share / Free Cache / Delete) ===
     activeItemSheet?.let { item ->
         ModalBottomSheet(
             onDismissRequest = { activeItemSheet = null },
@@ -1468,7 +2035,27 @@ private fun ValiseApp(
                     )
                 }
 
-                // 2. Store locally in standard Android filesystem (Downloads/Valise/...)
+                // 2. Rename & Move
+                SheetActionRow(
+                    icon = Icons.Default.DriveFileRenameOutline,
+                    title = "Rename",
+                    subtitle = "Change name across synced devices",
+                    onClick = {
+                        activeItemSheet = null
+                        renamingItem = item
+                    }
+                )
+                SheetActionRow(
+                    icon = Icons.AutoMirrored.Filled.DriveFileMove,
+                    title = "Move to folder…",
+                    subtitle = "Organize into another folder",
+                    onClick = {
+                        activeItemSheet = null
+                        movingItems = listOf(item)
+                    }
+                )
+
+                // 3. Store locally in standard Android filesystem (Downloads/Valise/...)
                 if (!item.isDir) {
                     SheetActionRow(
                         icon = Icons.Default.Download,
@@ -1488,7 +2075,7 @@ private fun ValiseApp(
                         }
                     )
 
-                    // 3. Share / Open with...
+                    // 4. Share / Open with...
                     SheetActionRow(
                         icon = Icons.Default.Share,
                         title = "Share",
@@ -1501,7 +2088,7 @@ private fun ValiseApp(
                         }
                     )
 
-                    // 4. Free local cache copy (keeps file safely on server)
+                    // 5. Free local cache copy (keeps file safely on server)
                     if (item.isCached) {
                         SheetActionRow(
                             icon = Icons.Default.CloudQueue,
@@ -1517,7 +2104,7 @@ private fun ValiseApp(
                     }
                 }
 
-                // 5. Move to Trash
+                // 6. Move to Trash (asks for confirmation!)
                 SheetActionRow(
                     icon = Icons.Default.DeleteOutline,
                     title = "Delete",
@@ -1525,10 +2112,7 @@ private fun ValiseApp(
                     tint = DangerRed,
                     onClick = {
                         activeItemSheet = null
-                        syncEngine.deleteDriveEntry(item.relPath)
-                        refreshUi()
-                        syncAnyReachable(silent = true)
-                        showToast("Deleted ${item.name}")
+                        pendingDeleteItems = listOf(item)
                     }
                 )
             }
@@ -1617,6 +2201,303 @@ private fun ValiseApp(
                 TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel") }
             }
         )
+    }
+
+    // === DELETE CONFIRMATION DIALOG (single or batch) ===
+    if (pendingDeleteItems.isNotEmpty()) {
+        val itemsToDelete = pendingDeleteItems
+        val single = itemsToDelete.size == 1
+        AlertDialog(
+            onDismissRequest = { pendingDeleteItems = emptyList() },
+            containerColor = SurfaceDark,
+            title = {
+                Text(
+                    if (single) {
+                        if (itemsToDelete[0].isDir) "Delete folder?" else "Delete file?"
+                    } else {
+                        "Delete ${itemsToDelete.size} items?"
+                    },
+                    color = TextMain
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (single) {
+                        Text(
+                            itemsToDelete[0].name,
+                            color = TextMain,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 14.sp
+                        )
+                    }
+                    Text(
+                        "This moves the selected ${if (single) "item" else "items"} to Trash across your synced devices.",
+                        color = TextSub,
+                        fontSize = 13.sp
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DangerRed,
+                        contentColor = Color.White
+                    ),
+                    onClick = {
+                        pendingDeleteItems = emptyList()
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                itemsToDelete.forEach { syncEngine.deleteDriveEntry(it.relPath) }
+                            }
+                            refreshUi()
+                            syncAnyReachable(silent = true)
+                            showToast(
+                                if (single) "Deleted ${itemsToDelete[0].name}"
+                                else "Deleted ${itemsToDelete.size} items"
+                            )
+                        }
+                    }
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteItems = emptyList() }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // === RENAME DIALOG ===
+    renamingItem?.let { target ->
+        var nextName by remember(target.relPath) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renamingItem = null },
+            containerColor = SurfaceDark,
+            title = { Text(if (target.isDir) "Rename Folder" else "Rename File", color = TextMain) },
+            text = {
+                OutlinedTextField(
+                    value = nextName,
+                    onValueChange = { nextName = it },
+                    singleLine = true,
+                    placeholder = { Text("New name") }
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = nextName.trim().isNotEmpty() && nextName.trim() != target.name,
+                    onClick = {
+                        val clean = nextName.trim()
+                        renamingItem = null
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { syncEngine.renameDriveEntry(target.relPath, clean) }
+                            }
+                            refreshUi()
+                            res.onSuccess {
+                                showToast("Renamed to $clean")
+                                syncAnyReachable(silent = true)
+                            }.onFailure { err ->
+                                showToast(err.message ?: "Rename failed")
+                            }
+                        }
+                    }
+                ) { Text("Rename") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingItem = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // === MOVE TO FOLDER SHEET ===
+    if (movingItems.isNotEmpty()) {
+        val toMove = movingItems
+        val blockedPrefixes = toMove.filter { it.isDir }.map { it.relPath.trim('/') }
+        val folders = remember(toMove, driveItems) {
+            syncEngine.listAllFolderPaths().filter { dest ->
+                blockedPrefixes.none { b -> dest == b || dest.startsWith("$b/") }
+            }
+        }
+        ModalBottomSheet(
+            onDismissRequest = { movingItems = emptyList() },
+            containerColor = SurfaceDark
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    if (toMove.size == 1) "Move \"${toMove[0].name}\" to…" else "Move ${toMove.size} items to…",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextMain
+                )
+                Spacer(Modifier.height(6.dp))
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    items(folders) { dest ->
+                        val label = if (dest.isEmpty()) "My Files (Root)" else dest.replace("/", " / ")
+                        SheetActionRow(
+                            icon = Icons.Default.Folder,
+                            title = label,
+                            subtitle = if (dest.isEmpty()) "Top level of your vault" else "Folder",
+                            tint = if (dest == currentPath) Accent else TextMain,
+                            onClick = {
+                                movingItems = emptyList()
+                                scope.launch {
+                                    val moved = withContext(Dispatchers.IO) {
+                                        var ok = 0
+                                        var firstErr: String? = null
+                                        for (item in toMove) {
+                                            runCatching { syncEngine.moveDriveEntry(item.relPath, dest) }
+                                                .onSuccess { ok++ }
+                                                .onFailure { if (firstErr == null) firstErr = it.message }
+                                        }
+                                        Pair(ok, firstErr)
+                                    }
+                                    refreshUi()
+                                    if (moved.first > 0) {
+                                        val destLabel = if (dest.isEmpty()) "My Files" else dest.substringAfterLast('/')
+                                        showToast("Moved ${moved.first} ${if (moved.first == 1) "item" else "items"} to $destLabel")
+                                        syncAnyReachable(silent = true)
+                                    } else if (moved.second != null) {
+                                        showToast(moved.second!!)
+                                    }
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // === INCOMING "SHARE TO VALISE" SHEET ===
+    if (sharedUris.isNotEmpty() || !sharedText.isNullOrEmpty()) {
+        val folders = remember(sharedUris, sharedText, driveItems) { syncEngine.listAllFolderPaths() }
+        var shareDest by remember(sharedUris, sharedText) { mutableStateOf(currentPath) }
+        var noteTitle by remember(sharedText) {
+            mutableStateOf("Shared note ${SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.getDefault()).format(Date())}.txt")
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = onClearShared,
+            containerColor = SurfaceDark
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    if (sharedUris.isNotEmpty()) {
+                        "Save ${sharedUris.size} ${if (sharedUris.size == 1) "file" else "files"} to Valise"
+                    } else {
+                        "Save shared text to Valise"
+                    },
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextMain
+                )
+
+                if (!sharedText.isNullOrEmpty() && sharedUris.isEmpty()) {
+                    OutlinedTextField(
+                        value = noteTitle,
+                        onValueChange = { noteTitle = it },
+                        label = { Text("File name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Text("Destination folder", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ValiseColors.Bg)
+                        .border(1.dp, Hairline, RoundedCornerShape(12.dp))
+                ) {
+                    items(folders) { dest ->
+                        val active = dest == shareDest
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (active) ValiseColors.GoldWash else Color.Transparent)
+                                .clickable { shareDest = dest }
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Default.Folder, contentDescription = null, tint = if (active) Accent else TextSub, modifier = Modifier.size(18.dp))
+                            Text(
+                                if (dest.isEmpty()) "My Files (Root)" else dest.replace("/", " / "),
+                                color = if (active) TextMain else TextSub,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                fontSize = 13.5.sp
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onClearShared,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) { Text("Cancel") }
+                    Button(
+                        onClick = {
+                            val uris = sharedUris
+                            val txt = sharedText
+                            val dest = shareDest
+                            val fileName = noteTitle.trim().replace("/", "_").ifBlank { "shared-note.txt" }
+                            onClearShared()
+                            scope.launch {
+                                val targetDir = if (dest.isEmpty()) vaultDir else File(vaultDir, dest)
+                                val savedCount = withContext(Dispatchers.IO) {
+                                    targetDir.mkdirs()
+                                    var n = 0
+                                    if (uris.isNotEmpty()) {
+                                        for (uri in uris) {
+                                            runCatching {
+                                                LocalStorageExporter.importContentUri(ctx, uri, targetDir, fileCrypto)
+                                                n++
+                                            }
+                                        }
+                                    } else if (!txt.isNullOrEmpty()) {
+                                        runCatching {
+                                            val dstFile = File(targetDir, fileName)
+                                            fileCrypto.writeEncryptedFromStream(txt.byteInputStream(Charsets.UTF_8), dstFile)
+                                            n++
+                                        }
+                                    }
+                                    syncEngine.primaryVaultFolder()?.let { syncEngine.scanFolder(it, selectiveCatalogOnly = true) }
+                                    n
+                                }
+                                selectedTab = 0
+                                currentPath = dest
+                                refreshUi()
+                                if (savedCount > 0) {
+                                    showToast("Saved $savedCount ${if (savedCount == 1) "item" else "items"} to Valise")
+                                    syncAnyReachable(silent = true)
+                                } else {
+                                    showToast("Couldn't import shared content")
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) { Text("Save") }
+                }
+            }
+        }
     }
 }
 

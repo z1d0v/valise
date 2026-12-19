@@ -8,10 +8,13 @@ ApplicationWindow {
     visible: true
     width: 1120
     height: 720
-    minimumWidth: 820
-    minimumHeight: 540
+    minimumWidth: 460
+    minimumHeight: 420
     title: "Valise"
     color: Theme.background
+
+    readonly property bool compactRail: root.width < 820
+    readonly property int pageMargin: compactRail ? 16 : 28
 
     // 0 = Files, 1 = Sync, 2 = Pairing
     property int currentTab: 0
@@ -19,6 +22,9 @@ ApplicationWindow {
     property bool showNewFolderBar: false
     property string previewImageRel: ""
     property string previewImageName: ""
+    property string pendingDeletePath: ""
+    property string pendingDeleteName: ""
+    property bool pendingDeleteIsDir: false
 
     function isImageExt(ext) {
         return ["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp"].indexOf((ext || "").toLowerCase()) >= 0;
@@ -83,12 +89,13 @@ ApplicationWindow {
         property bool subtle: false
         property bool positive: false
         property bool danger: false
+        property bool dangerSolid: false
         implicitHeight: 32
         leftPadding: 12
         rightPadding: 12
         hoverEnabled: true
         font.pixelSize: 13
-        font.weight: primary || positive ? Font.DemiBold : Font.Medium
+        font.weight: primary || positive || dangerSolid ? Font.DemiBold : Font.Medium
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.NoButton
@@ -97,22 +104,32 @@ ApplicationWindow {
         contentItem: Text {
             text: parent.text
             font: parent.font
-            color: parent.primary || parent.positive
-                   ? Theme.onAccent
-                   : (parent.danger ? Theme.danger : Theme.foreground)
+            color: parent.dangerSolid
+                   ? "#FFFFFF"
+                   : (parent.primary || parent.positive
+                      ? Theme.onAccent
+                      : (parent.danger ? Theme.danger : Theme.foreground))
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
         }
         background: Rectangle {
             radius: 8
-            color: parent.primary
-                   ? (parent.hovered ? Qt.lighter(Theme.accent, 1.08) : Theme.accent)
-                   : parent.positive
-                     ? (parent.hovered ? Qt.lighter(Theme.success, 1.08) : Theme.success)
-                     : parent.subtle
-                       ? (parent.hovered ? Theme.surfaceAlt : "transparent")
-                       : (parent.hovered ? Theme.surfaceAlt : Theme.surface)
-            border.width: (parent.primary || parent.positive || parent.subtle) ? 0 : 1
+            color: parent.dangerSolid
+                   ? (parent.hovered ? Qt.lighter(Theme.danger, 1.08) : Theme.danger)
+                   : parent.primary
+                     ? (parent.hovered ? Qt.lighter(Theme.accent, 1.08) : Theme.accent)
+                     : parent.positive
+                       ? (parent.hovered ? Qt.lighter(Theme.success, 1.08) : Theme.success)
+                       : parent.subtle
+                         ? (parent.hovered
+                            ? (parent.danger
+                               ? Qt.rgba(Theme.danger.r, Theme.danger.g, Theme.danger.b, 0.18)
+                               : Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.10))
+                            : "transparent")
+                         : (parent.hovered ? Theme.surfaceAlt : Theme.surface)
+            border.width: (parent.primary || parent.positive || parent.dangerSolid)
+                          ? 0
+                          : (parent.subtle ? (parent.hovered && parent.danger ? 1 : 0) : 1)
             border.color: parent.danger ? Theme.danger : Theme.border
         }
     }
@@ -128,9 +145,10 @@ ApplicationWindow {
         anchors.fill: parent
         spacing: 0
 
-        // === MINIMAL PROTON-DRIVE STYLE SIDEBAR (3 TABS ONLY) ===
+        // === ADAPTIVE SIDEBAR (200px wide -> 64px minimalist icon rail when tiled/narrow) ===
         Rectangle {
-            Layout.preferredWidth: 210
+            Layout.preferredWidth: root.compactRail ? 64 : 204
+            Layout.minimumWidth: root.compactRail ? 64 : 204
             Layout.fillHeight: true
             color: Theme.surface
 
@@ -143,13 +161,14 @@ ApplicationWindow {
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: 16
+                anchors.margins: root.compactRail ? 10 : 16
                 spacing: 4
 
                 // Brand: Vault Monogram Logo #2 + wide-tracked VALISE wordmark
                 RowLayout {
                     spacing: 10
-                    Layout.leftMargin: 6
+                    Layout.alignment: root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft
+                    Layout.leftMargin: root.compactRail ? 0 : 6
                     Layout.topMargin: 4
                     Layout.bottomMargin: 18
                     Image {
@@ -161,6 +180,7 @@ ApplicationWindow {
                         smooth: true
                     }
                     Text {
+                        visible: !root.compactRail
                         text: "V A L I S E"
                         color: Theme.accent
                         font.pixelSize: 13
@@ -179,7 +199,7 @@ ApplicationWindow {
                         required property int index
                         required property var modelData
                         Layout.fillWidth: true
-                        height: 38
+                        height: 40
                         radius: 9
                         color: root.currentTab === index
                                ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
@@ -187,15 +207,19 @@ ApplicationWindow {
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 12
-                            anchors.rightMargin: 12
+                            anchors.leftMargin: root.compactRail ? 0 : 12
+                            anchors.rightMargin: root.compactRail ? 0 : 12
                             spacing: 10
                             Text {
                                 text: modelData.icon
                                 color: root.currentTab === index ? Theme.accent : Theme.muted
-                                font.pixelSize: 14
+                                font.pixelSize: root.compactRail ? 16 : 14
+                                Layout.alignment: Qt.AlignVCenter | (root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft)
+                                Layout.fillWidth: root.compactRail
+                                horizontalAlignment: root.compactRail ? Text.AlignHCenter : Text.AlignLeft
                             }
                             Text {
+                                visible: !root.compactRail
                                 text: modelData.label
                                 color: root.currentTab === index ? Theme.foreground : Theme.muted
                                 font.pixelSize: 14
@@ -204,14 +228,28 @@ ApplicationWindow {
                             }
                             // Quiet notification dot for pending pairing or conflicts
                             Rectangle {
-                                visible: (index === 2 && Daemon.pendingPairs.length > 0)
-                                         || (index === 1 && Daemon.conflicts.length > 0)
+                                visible: !root.compactRail && ((index === 2 && Daemon.pendingPairs.length > 0)
+                                         || (index === 1 && Daemon.conflicts.length > 0))
                                 width: 8
                                 height: 8
                                 radius: 4
                                 color: Theme.warning
                             }
                         }
+
+                        // Compact-mode notification badge dot
+                        Rectangle {
+                            visible: root.compactRail && ((index === 2 && Daemon.pendingPairs.length > 0)
+                                     || (index === 1 && Daemon.conflicts.length > 0))
+                            anchors.top: parent.top
+                            anchors.right: parent.right
+                            anchors.margins: 7
+                            width: 7
+                            height: 7
+                            radius: 4
+                            color: Theme.warning
+                        }
+
                         MouseArea {
                             id: navHover
                             anchors.fill: parent
@@ -222,6 +260,8 @@ ApplicationWindow {
                                 if (index === 0) Daemon.refreshFiles();
                             }
                         }
+                        ToolTip.visible: root.compactRail && navHover.containsMouse
+                        ToolTip.text: modelData.label
                     }
                 }
 
@@ -230,22 +270,24 @@ ApplicationWindow {
                 // Subtle bottom storage + device footer
                 ColumnLayout {
                     Layout.fillWidth: true
-                    Layout.leftMargin: 8
-                    Layout.rightMargin: 8
+                    Layout.leftMargin: root.compactRail ? 0 : 8
+                    Layout.rightMargin: root.compactRail ? 0 : 8
                     Layout.bottomMargin: 4
                     spacing: 4
 
                     RowLayout {
+                        Layout.alignment: root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft
                         spacing: 6
                         Rectangle {
-                            width: 7
-                            height: 7
+                            width: 8
+                            height: 8
                             radius: 4
                             color: Daemon.connected
                                    ? (Daemon.progress.active ? Theme.accent : Theme.success)
                                    : Theme.danger
                         }
                         Text {
+                            visible: !root.compactRail
                             text: !Daemon.connected
                                   ? "Starting..."
                                   : (Daemon.progress.active ? "Syncing..." : Daemon.deviceName)
@@ -256,10 +298,13 @@ ApplicationWindow {
                         }
                     }
                     Text {
+                        visible: !root.compactRail
                         text: root.totalVaultFiles() + " files • " + Daemon.formatBytes(root.totalVaultBytes())
                         color: Theme.muted
                         font.pixelSize: 11
                         opacity: 0.75
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
                     }
                 }
             }
@@ -267,20 +312,26 @@ ApplicationWindow {
 
         // === MAIN VIEWPORT ===
         StackLayout {
+            id: mainStack
+            readonly property bool stackToolbar: width < 680
+            readonly property bool hideModifiedCol: width < 560
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
             Layout.fillHeight: true
+            clip: true
             currentIndex: root.currentTab
 
             // =================================================================
-            // TAB 0: FILES (PROTON DRIVE CLEAN FILE & FOLDER BROWSER)
+            // TAB 0: FILES (RESPONSIVE PROTON DRIVE FILE & FOLDER BROWSER)
             // =================================================================
             ColumnLayout {
                 spacing: 0
 
-                // Slim Toolbar: Breadcrumbs + Compact Search + Small "+ Folder" & "+ Files" buttons
+                // Responsive Toolbar: single row when wide, clean 2-row wrap when tiled/narrow (buttons NEVER clip!)
                 Rectangle {
                     Layout.fillWidth: true
-                    height: 60
+                    Layout.preferredHeight: filesToolbarCol.implicitHeight + 24
+                    implicitHeight: filesToolbarCol.implicitHeight + 24
                     color: Theme.background
                     Rectangle {
                         anchors.bottom: parent.bottom
@@ -289,105 +340,172 @@ ApplicationWindow {
                         color: Theme.border
                     }
 
-                    RowLayout {
+                    ColumnLayout {
+                        id: filesToolbarCol
                         anchors.fill: parent
-                        anchors.leftMargin: 28
-                        anchors.rightMargin: 28
+                        anchors.leftMargin: root.pageMargin
+                        anchors.rightMargin: root.pageMargin
+                        anchors.topMargin: 12
+                        anchors.bottomMargin: 12
                         spacing: 10
 
-                        // Back button when inside subfolder
-                        ActionBtn {
-                            visible: Daemon.currentPath.length > 0
-                            subtle: true
-                            text: "←"
-                            implicitWidth: 32
-                            onClicked: Daemon.navigateUp()
-                        }
-
-                        // Clickable Breadcrumb Trail
                         RowLayout {
-                            spacing: 6
-                            Text {
-                                text: "My Files"
-                                color: Daemon.currentPath.length === 0 ? Theme.foreground : Theme.muted
-                                font.pixelSize: 16
-                                font.weight: Font.DemiBold
-                                MouseArea {
-                                    anchors.fill: parent
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: Daemon.browsePath("")
-                                }
+                            Layout.fillWidth: true
+                            spacing: 10
+
+                            // Back button when inside subfolder
+                            ActionBtn {
+                                visible: Daemon.currentPath.length > 0
+                                subtle: true
+                                text: "←"
+                                implicitWidth: 32
+                                onClicked: Daemon.navigateUp()
                             }
-                            Repeater {
-                                model: Daemon.currentPath.length > 0 ? Daemon.currentPath.split("/") : []
-                                delegate: RowLayout {
-                                    required property int index
-                                    required property string modelData
+
+                            // Clickable Breadcrumb Trail (fills remaining space & clips cleanly so buttons never overflow!)
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 80
+                                implicitHeight: 32
+                                clip: true
+
+                                Row {
+                                    anchors.verticalCenter: parent.verticalCenter
                                     spacing: 6
-                                    Text { text: "›"; color: Theme.muted; font.pixelSize: 15 }
                                     Text {
-                                        property bool isLast: index === (Daemon.currentPath.split("/").length - 1)
-                                        text: modelData
-                                        color: isLast ? Theme.foreground : Theme.muted
-                                        font.pixelSize: 15
-                                        font.weight: isLast ? Font.DemiBold : Font.Normal
+                                        text: "My Files"
+                                        color: Daemon.currentPath.length === 0 ? Theme.foreground : Theme.muted
+                                        font.pixelSize: 16
+                                        font.weight: Font.DemiBold
                                         MouseArea {
                                             anchors.fill: parent
                                             cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                const parts = Daemon.currentPath.split("/");
-                                                Daemon.browsePath(parts.slice(0, index + 1).join("/"));
+                                            onClicked: Daemon.browsePath("")
+                                        }
+                                    }
+                                    Repeater {
+                                        model: Daemon.currentPath.length > 0 ? Daemon.currentPath.split("/") : []
+                                        delegate: Row {
+                                            required property int index
+                                            required property string modelData
+                                            spacing: 6
+                                            Text { text: "›"; color: Theme.muted; font.pixelSize: 15 }
+                                            Text {
+                                                property bool isLast: index === (Daemon.currentPath.split("/").length - 1)
+                                                text: modelData
+                                                color: isLast ? Theme.foreground : Theme.muted
+                                                font.pixelSize: 15
+                                                font.weight: isLast ? Font.DemiBold : Font.Normal
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        const parts = Daemon.currentPath.split("/");
+                                                        Daemon.browsePath(parts.slice(0, index + 1).join("/"));
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        Item { Layout.fillWidth: true }
-
-                        // Compact Search Input
-                        TextField {
-                            Layout.preferredWidth: 200
-                            implicitHeight: 32
-                            placeholderText: "Search files..."
-                            text: Daemon.searchQuery
-                            onTextChanged: Daemon.setSearchQuery(text)
-                            color: Theme.foreground
-                            placeholderTextColor: Theme.muted
-                            font.pixelSize: 13
-                            leftPadding: 11
-                            rightPadding: 11
-                            background: Rectangle {
-                                radius: 8
-                                color: Theme.surface
-                                border.width: 1
-                                border.color: parent.activeFocus ? Theme.accent : Theme.border
-                            }
-                        }
-
-                        // Compact Proton-style toolbar buttons: New folder, + Folder, + Files
-                        ActionBtn {
-                            subtle: true
-                            text: "New folder"
-                            onClicked: {
-                                root.showNewFolderBar = !root.showNewFolderBar;
-                                if (root.showNewFolderBar) {
-                                    inlineFolderName.text = "";
-                                    inlineFolderName.forceActiveFocus();
+                            // Inline controls on wide windows
+                            TextField {
+                                visible: !mainStack.stackToolbar
+                                Layout.preferredWidth: Math.min(200, Math.max(130, mainStack.width * 0.23))
+                                Layout.minimumWidth: 110
+                                implicitHeight: 32
+                                placeholderText: "Search files..."
+                                text: Daemon.searchQuery
+                                onTextChanged: Daemon.setSearchQuery(text)
+                                color: Theme.foreground
+                                placeholderTextColor: Theme.muted
+                                font.pixelSize: 13
+                                leftPadding: 11
+                                rightPadding: 11
+                                background: Rectangle {
+                                    radius: 8
+                                    color: Theme.surface
+                                    border.width: 1
+                                    border.color: parent.activeFocus ? Theme.accent : Theme.border
                                 }
                             }
+
+                            ActionBtn {
+                                visible: !mainStack.stackToolbar
+                                subtle: true
+                                text: "New folder"
+                                onClicked: {
+                                    root.showNewFolderBar = !root.showNewFolderBar;
+                                    if (root.showNewFolderBar) {
+                                        inlineFolderName.text = "";
+                                        inlineFolderName.forceActiveFocus();
+                                    }
+                                }
+                            }
+
+                            ActionBtn {
+                                visible: !mainStack.stackToolbar
+                                text: "+ Folder"
+                                onClicked: Daemon.pickAndImportFolder()
+                            }
+
+                            ActionBtn {
+                                visible: !mainStack.stackToolbar
+                                text: "+ Files"
+                                primary: true
+                                onClicked: Daemon.pickAndImportFiles()
+                            }
                         }
 
-                        ActionBtn {
-                            text: "+ Folder"
-                            onClicked: Daemon.pickAndImportFolder()
-                        }
+                        // Compact second row on narrow / tiled windows (wraps cleanly via Flow — zero clipping!)
+                        Flow {
+                            visible: mainStack.stackToolbar
+                            Layout.fillWidth: true
+                            spacing: 8
 
-                        ActionBtn {
-                            text: "+ Files"
-                            primary: true
-                            onClicked: Daemon.pickAndImportFiles()
+                            TextField {
+                                width: Math.max(140, Math.min(220, filesToolbarCol.width - 250))
+                                height: 32
+                                placeholderText: "Search files..."
+                                text: Daemon.searchQuery
+                                onTextChanged: Daemon.setSearchQuery(text)
+                                color: Theme.foreground
+                                placeholderTextColor: Theme.muted
+                                font.pixelSize: 13
+                                leftPadding: 10
+                                rightPadding: 10
+                                background: Rectangle {
+                                    radius: 8
+                                    color: Theme.surface
+                                    border.width: 1
+                                    border.color: parent.activeFocus ? Theme.accent : Theme.border
+                                }
+                            }
+
+                            ActionBtn {
+                                subtle: true
+                                text: "New folder"
+                                onClicked: {
+                                    root.showNewFolderBar = !root.showNewFolderBar;
+                                    if (root.showNewFolderBar) {
+                                        inlineFolderName.text = "";
+                                        inlineFolderName.forceActiveFocus();
+                                    }
+                                }
+                            }
+
+                            ActionBtn {
+                                text: "+ Folder"
+                                onClicked: Daemon.pickAndImportFolder()
+                            }
+
+                            ActionBtn {
+                                text: "+ Files"
+                                primary: true
+                                onClicked: Daemon.pickAndImportFiles()
+                            }
                         }
                     }
                 }
@@ -401,13 +519,15 @@ ApplicationWindow {
                     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 28
-                        anchors.rightMargin: 28
+                        anchors.leftMargin: root.pageMargin
+                        anchors.rightMargin: root.pageMargin
                         spacing: 10
-                        Text { text: "New folder:"; color: Theme.muted; font.pixelSize: 13 }
+                        Text { visible: mainStack.width >= 500; text: "New folder:"; color: Theme.muted; font.pixelSize: 13 }
                         TextField {
                             id: inlineFolderName
-                            Layout.preferredWidth: 260
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: 280
+                            Layout.minimumWidth: 100
                             implicitHeight: 32
                             placeholderText: "Enter folder name..."
                             color: Theme.foreground
@@ -464,11 +584,11 @@ ApplicationWindow {
                     }
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 32
-                        anchors.rightMargin: 32
+                        anchors.leftMargin: root.pageMargin + 4
+                        anchors.rightMargin: root.pageMargin + 4
                         Text { text: "Name"; color: Theme.muted; font.pixelSize: 11; font.weight: Font.Medium; Layout.fillWidth: true }
-                        Text { text: "Modified"; color: Theme.muted; font.pixelSize: 11; font.weight: Font.Medium; Layout.preferredWidth: 130 }
-                        Text { text: "Size"; color: Theme.muted; font.pixelSize: 11; font.weight: Font.Medium; Layout.preferredWidth: 90 }
+                        Text { visible: !mainStack.hideModifiedCol; text: "Modified"; color: Theme.muted; font.pixelSize: 11; font.weight: Font.Medium; Layout.preferredWidth: 130 }
+                        Text { text: "Size"; color: Theme.muted; font.pixelSize: 11; font.weight: Font.Medium; Layout.preferredWidth: mainStack.hideModifiedCol ? 68 : 90 }
                         Item { Layout.preferredWidth: 72 }
                     }
                 }
@@ -540,10 +660,16 @@ ApplicationWindow {
                     }
 
                     delegate: Rectangle {
+                        id: fileRow
                         required property var modelData
+                        readonly property bool rowHovered: rowHover.hovered || openBtn.hovered || delBtn.hovered
                         width: fileList.width
                         height: 48
-                        color: rowArea.containsMouse ? Theme.surfaceAlt : "transparent"
+                        color: rowHovered ? Theme.surfaceAlt : "transparent"
+
+                        HoverHandler {
+                            id: rowHover
+                        }
 
                         Rectangle {
                             anchors.bottom: parent.bottom
@@ -559,7 +685,6 @@ ApplicationWindow {
                         MouseArea {
                             id: rowArea
                             anchors.fill: parent
-                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 if (modelData.is_dir) Daemon.browsePath(modelData.rel_path);
@@ -581,8 +706,8 @@ ApplicationWindow {
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 32
-                            anchors.rightMargin: 32
+                            anchors.leftMargin: root.pageMargin + 4
+                            anchors.rightMargin: root.pageMargin + 4
                             spacing: 12
 
                             // Clean Tinted Icon Tile
@@ -612,10 +737,12 @@ ApplicationWindow {
                                 font.weight: modelData.is_dir ? Font.Medium : Font.Normal
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
+                                Layout.minimumWidth: 60
                             }
 
-                            // Modified Date
+                            // Modified Date (auto-hides on narrow tiled splits)
                             Text {
+                                visible: !mainStack.hideModifiedCol
                                 text: Daemon.formatDate(modelData.mtime_ms)
                                 color: Theme.muted
                                 font.pixelSize: 13
@@ -629,17 +756,18 @@ ApplicationWindow {
                                       : Daemon.formatBytes(modelData.size)
                                 color: Theme.muted
                                 font.pixelSize: 13
-                                Layout.preferredWidth: 90
+                                Layout.preferredWidth: mainStack.hideModifiedCol ? 68 : 90
                             }
 
-                            // Hover-only subtle actions (keeps table razor-clean!)
+                            // Hover-only subtle actions (stays visible while approaching & hovering buttons!)
                             RowLayout {
                                 Layout.preferredWidth: 72
                                 spacing: 4
-                                opacity: rowArea.containsMouse ? 1.0 : 0.0
+                                opacity: fileRow.rowHovered ? 1.0 : 0.0
                                 Behavior on opacity { NumberAnimation { duration: 110 } }
 
                                 ActionBtn {
+                                    id: openBtn
                                     subtle: true
                                     text: "↗"
                                     implicitWidth: 32
@@ -648,13 +776,18 @@ ApplicationWindow {
                                     onClicked: Daemon.openDriveItem(modelData.rel_path)
                                 }
                                 ActionBtn {
+                                    id: delBtn
                                     subtle: true
                                     danger: true
                                     text: "×"
                                     implicitWidth: 32
                                     ToolTip.visible: hovered
                                     ToolTip.text: "Move to Trash"
-                                    onClicked: Daemon.deleteFile(modelData.rel_path)
+                                    onClicked: {
+                                        root.pendingDeletePath = modelData.rel_path;
+                                        root.pendingDeleteName = modelData.name;
+                                        root.pendingDeleteIsDir = !!modelData.is_dir;
+                                    }
                                 }
                             }
                         }
@@ -681,11 +814,12 @@ ApplicationWindow {
                         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 28
-                            anchors.rightMargin: 28
+                            anchors.leftMargin: root.pageMargin
+                            anchors.rightMargin: root.pageMargin
+                            spacing: 8
                             Text { text: "Sync"; color: Theme.foreground; font.pixelSize: 16; font.weight: Font.DemiBold }
                             Item { Layout.fillWidth: true }
-                            ActionBtn { text: "Open Drive Folder"; onClicked: Daemon.openLocalPath(Daemon.vaultRoot) }
+                            ActionBtn { text: mainStack.width < 520 ? "Folder" : "Open Drive Folder"; onClicked: Daemon.openLocalPath(Daemon.vaultRoot) }
                             ActionBtn { text: "Sync Now"; primary: true; onClicked: Daemon.syncNow() }
                         }
                     }
@@ -693,8 +827,9 @@ ApplicationWindow {
                     // Main Sync Status Card
                     CleanCard {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
+                        Layout.preferredHeight: syncCol.implicitHeight + 36
                         implicitHeight: syncCol.implicitHeight + 36
                         ColumnLayout {
                             id: syncCol
@@ -753,23 +888,31 @@ ApplicationWindow {
                         }
                     }
 
-                    // Appearance Mode Card (System / OLED Dark / Washi Light)
+                    // Appearance Mode Card (System / OLED Dark / Washi Light — stacks cleanly when narrow!)
                     CleanCard {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
-                        Layout.preferredHeight: appRow.implicitHeight + 32
-                        implicitHeight: appRow.implicitHeight + 32
-                        RowLayout {
-                            id: appRow
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
+                        Layout.preferredHeight: appGrid.implicitHeight + 32
+                        implicitHeight: appGrid.implicitHeight + 32
+                        GridLayout {
+                            id: appGrid
                             anchors.fill: parent
                             anchors.margins: 16
-                            spacing: 16
+                            columns: mainStack.width < 580 ? 1 : 2
+                            columnSpacing: 16
+                            rowSpacing: 12
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 spacing: 2
                                 Text { text: "Appearance"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold }
-                                Text { text: "Follow Omarchy system theme, or switch between OLED Dark and Washi Light."; color: Theme.muted; font.pixelSize: 12 }
+                                Text {
+                                    text: "Follow Omarchy system theme, or switch between OLED Dark and Washi Light."
+                                    color: Theme.muted
+                                    font.pixelSize: 12
+                                    wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                }
                             }
                             Rectangle {
                                 radius: 10
@@ -818,9 +961,10 @@ ApplicationWindow {
                     CleanCard {
                         visible: Daemon.conflicts.length > 0
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
                         border.color: Theme.warning
+                        Layout.preferredHeight: cCol.implicitHeight + 32
                         implicitHeight: cCol.implicitHeight + 32
                         ColumnLayout {
                             id: cCol
@@ -851,8 +995,9 @@ ApplicationWindow {
                     CleanCard {
                         visible: Daemon.trash.length > 0
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
+                        Layout.preferredHeight: tCol.implicitHeight + 32
                         implicitHeight: tCol.implicitHeight + 32
                         ColumnLayout {
                             id: tCol
@@ -876,8 +1021,9 @@ ApplicationWindow {
                     // Quiet Recent Activity
                     CleanCard {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
+                        Layout.preferredHeight: evCol.implicitHeight + 32
                         implicitHeight: evCol.implicitHeight + 32
                         ColumnLayout {
                             id: evCol
@@ -923,8 +1069,8 @@ ApplicationWindow {
                         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 28
-                            anchors.rightMargin: 28
+                            anchors.leftMargin: root.pageMargin
+                            anchors.rightMargin: root.pageMargin
                             Text { text: "Pairing"; color: Theme.foreground; font.pixelSize: 16; font.weight: Font.DemiBold }
                             Item { Layout.fillWidth: true }
                             Text {
@@ -932,6 +1078,7 @@ ApplicationWindow {
                                 color: Theme.muted
                                 font.family: "monospace"
                                 font.pixelSize: 11
+                                elide: Text.ElideRight
                             }
                         }
                     }
@@ -942,8 +1089,8 @@ ApplicationWindow {
                         delegate: CleanCard {
                             required property var modelData
                             Layout.fillWidth: true
-                            Layout.leftMargin: 28
-                            Layout.rightMargin: 28
+                            Layout.leftMargin: root.pageMargin
+                            Layout.rightMargin: root.pageMargin
                             border.color: Theme.accent
                             Layout.preferredHeight: 74
                             implicitHeight: 74
@@ -954,7 +1101,7 @@ ApplicationWindow {
                                 ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 2
-                                    Text { text: "Allow " + modelData.device_name + " to connect?"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold }
+                                    Text { text: "Allow " + modelData.device_name + " to connect?"; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
                                     Text { text: "Match code: " + modelData.sas_code; color: Theme.accent; font.family: "monospace"; font.pixelSize: 13; font.weight: Font.Bold }
                                 }
                                 ActionBtn { text: "Decline"; onClicked: Daemon.rejectPair(modelData.device_id) }
@@ -967,8 +1114,8 @@ ApplicationWindow {
                     Rectangle {
                         visible: Daemon.trustedPeers.length > 0
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
                         Layout.preferredHeight: tpCol.implicitHeight + 38
                         implicitHeight: tpCol.implicitHeight + 38
                         radius: 13
@@ -1009,6 +1156,7 @@ ApplicationWindow {
                                 }
                                 Item { Layout.fillWidth: true }
                                 Text {
+                                    visible: mainStack.width >= 500
                                     text: "Encrypted • Noise v2"
                                     color: Theme.muted
                                     font.pixelSize: 11
@@ -1032,7 +1180,7 @@ ApplicationWindow {
                                         anchors.fill: parent
                                         anchors.leftMargin: 14
                                         anchors.rightMargin: 14
-                                        spacing: 12
+                                        spacing: 10
 
                                         Rectangle {
                                             width: 34
@@ -1052,14 +1200,18 @@ ApplicationWindow {
 
                                         ColumnLayout {
                                             Layout.fillWidth: true
+                                            Layout.minimumWidth: 60
                                             spacing: 2
                                             RowLayout {
+                                                Layout.fillWidth: true
                                                 spacing: 8
                                                 Text {
                                                     text: modelData.device_name
                                                     color: Theme.foreground
                                                     font.pixelSize: 14
                                                     font.weight: Font.DemiBold
+                                                    elide: Text.ElideRight
+                                                    Layout.maximumWidth: parent.width - (livePeer ? 56 : 0)
                                                 }
                                                 Rectangle {
                                                     visible: !!livePeer
@@ -1083,6 +1235,8 @@ ApplicationWindow {
                                                       : (modelData.last_addr ? "Last seen at " + modelData.last_addr.split(":")[0] : "Paired • Ready to sync")
                                                 color: Theme.muted
                                                 font.pixelSize: 11
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
                                             }
                                         }
 
@@ -1098,7 +1252,7 @@ ApplicationWindow {
                                         ActionBtn {
                                             subtle: true
                                             danger: true
-                                            text: "Remove"
+                                            text: mainStack.width < 480 ? "×" : "Remove"
                                             onClicked: Daemon.removePeer(modelData.device_id)
                                         }
                                     }
@@ -1110,16 +1264,18 @@ ApplicationWindow {
                     // Discoverable on Wi-Fi Card (Fixed title = ON state; Off = Stealth)
                     CleanCard {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
                         border.color: Daemon.discoverable ? Theme.accent : Theme.border
-                        Layout.preferredHeight: discRow.implicitHeight + 36
-                        implicitHeight: discRow.implicitHeight + 36
-                        RowLayout {
-                            id: discRow
+                        Layout.preferredHeight: discGrid.implicitHeight + 36
+                        implicitHeight: discGrid.implicitHeight + 36
+                        GridLayout {
+                            id: discGrid
                             anchors.fill: parent
                             anchors.margins: 18
-                            spacing: 16
+                            columns: mainStack.width < 520 ? 1 : 2
+                            columnSpacing: 16
+                            rowSpacing: 12
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 spacing: 4
@@ -1178,8 +1334,8 @@ ApplicationWindow {
                         id: nearbyCard
                         property var nearbyNew: root.unpairedDiscoveredPeers()
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
                         Layout.preferredHeight: nearCol.implicitHeight + 36
                         implicitHeight: nearCol.implicitHeight + 36
                         ColumnLayout {
@@ -1193,6 +1349,8 @@ ApplicationWindow {
                                 text: "Looking for new devices on this Wi-Fi network..."
                                 color: Theme.muted
                                 font.pixelSize: 13
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
                             }
                             Repeater {
                                 model: nearbyCard.nearbyNew
@@ -1209,7 +1367,7 @@ ApplicationWindow {
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         spacing: 1
-                                        Text { text: modelData.device_name; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.Medium }
+                                        Text { text: modelData.device_name; color: Theme.foreground; font.pixelSize: 14; font.weight: Font.Medium; elide: Text.ElideRight; Layout.fillWidth: true }
                                         Text { text: modelData.via_wifi_direct ? "Direct connection" : "Home Wi-Fi"; color: Theme.muted; font.pixelSize: 11 }
                                     }
                                     ActionBtn {
@@ -1222,18 +1380,20 @@ ApplicationWindow {
                         }
                     }
 
-                    // Consolidated Direct Connect (Wi-Fi Direct away from home)
+                    // Consolidated Direct Connect (Wi-Fi Direct away from home — QR stacks cleanly on narrow windows)
                     CleanCard {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 28
-                        Layout.rightMargin: 28
-                        Layout.preferredHeight: dcRow.implicitHeight + 36
-                        implicitHeight: dcRow.implicitHeight + 36
-                        RowLayout {
-                            id: dcRow
+                        Layout.leftMargin: root.pageMargin
+                        Layout.rightMargin: root.pageMargin
+                        Layout.preferredHeight: dcGrid.implicitHeight + 36
+                        implicitHeight: dcGrid.implicitHeight + 36
+                        GridLayout {
+                            id: dcGrid
                             anchors.fill: parent
                             anchors.margins: 18
-                            spacing: 20
+                            columns: mainStack.width < 560 ? 1 : 2
+                            columnSpacing: 20
+                            rowSpacing: 14
 
                             ColumnLayout {
                                 Layout.fillWidth: true
@@ -1254,6 +1414,8 @@ ApplicationWindow {
                                     color: Theme.accent
                                     font.family: "monospace"
                                     font.pixelSize: 12
+                                    wrapMode: Text.WrapAnywhere
+                                    Layout.fillWidth: true
                                 }
                                 RowLayout {
                                     Layout.topMargin: 4
@@ -1273,6 +1435,8 @@ ApplicationWindow {
                                 visible: !!(Daemon.wifiDirect.active && Daemon.wifiDirect.wifi_qr_payload)
                                 width: 154
                                 height: 154
+                                Layout.preferredWidth: 154
+                                Layout.preferredHeight: 154
                                 radius: 10
                                 color: "#ffffff"
                                 QrCode {
@@ -1284,11 +1448,11 @@ ApplicationWindow {
                         }
                     }
 
-                    // Subtle optional manual IP fallback (tucked away cleanly)
-                    RowLayout {
+                    // Subtle optional manual IP fallback (wraps cleanly on narrow splits)
+                    Flow {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 30
-                        Layout.rightMargin: 28
+                        Layout.leftMargin: root.pageMargin + 2
+                        Layout.rightMargin: root.pageMargin
                         spacing: 8
                         ActionBtn {
                             subtle: true
@@ -1298,8 +1462,8 @@ ApplicationWindow {
                         TextField {
                             id: manualIpField
                             visible: root.showManualIp
-                            Layout.preferredWidth: 220
-                            implicitHeight: 32
+                            width: 200
+                            height: 32
                             placeholderText: "192.168.1.50"
                             color: Theme.foreground
                             placeholderTextColor: Theme.muted
@@ -1383,6 +1547,120 @@ ApplicationWindow {
                     asynchronous: true
                     smooth: true
                     cache: false
+                }
+            }
+        }
+    }
+
+    // Delete Confirmation Overlay (in-window modal — crisp focus, Esc/Enter support)
+    Rectangle {
+        id: deleteConfirmOverlay
+        visible: root.pendingDeletePath.length > 0
+        anchors.fill: parent
+        color: Qt.rgba(0, 0, 0, 0.62)
+        focus: visible
+        z: 60
+        Keys.onEscapePressed: root.pendingDeletePath = ""
+        Keys.onReturnPressed: {
+            const p = root.pendingDeletePath;
+            root.pendingDeletePath = "";
+            if (p.length > 0) Daemon.deleteFile(p);
+        }
+        Keys.onEnterPressed: {
+            const p = root.pendingDeletePath;
+            root.pendingDeletePath = "";
+            if (p.length > 0) Daemon.deleteFile(p);
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.pendingDeletePath = ""
+        }
+
+        CleanCard {
+            anchors.centerIn: parent
+            width: Math.min(420, root.width - 64)
+            implicitHeight: delDialogCol.implicitHeight + 40
+            border.color: Qt.rgba(Theme.danger.r, Theme.danger.g, Theme.danger.b, 0.45)
+
+            // Absorb clicks inside the dialog card so they don't hit the backdrop MouseArea
+            MouseArea {
+                anchors.fill: parent
+                onClicked: {}
+            }
+
+            ColumnLayout {
+                id: delDialogCol
+                anchors.fill: parent
+                anchors.margins: 20
+                spacing: 14
+
+                Text {
+                    text: root.pendingDeleteIsDir ? "Delete folder?" : "Delete file?"
+                    color: Theme.foreground
+                    font.pixelSize: 16
+                    font.weight: Font.DemiBold
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: delItemCol.implicitHeight + 16
+                    radius: 8
+                    color: Theme.surfaceAlt
+                    border.width: 1
+                    border.color: Theme.border
+                    ColumnLayout {
+                        id: delItemCol
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 2
+                        Text {
+                            text: root.pendingDeleteName
+                            color: Theme.foreground
+                            font.pixelSize: 13
+                            font.weight: Font.Medium
+                            elide: Text.ElideMiddle
+                            Layout.fillWidth: true
+                        }
+                        Text {
+                            visible: root.pendingDeletePath !== root.pendingDeleteName
+                            text: root.pendingDeletePath
+                            color: Theme.muted
+                            font.pixelSize: 11
+                            elide: Text.ElideMiddle
+                            Layout.fillWidth: true
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.pendingDeleteIsDir
+                          ? "This will remove the folder and move any files inside to Trash across your synced devices."
+                          : "This will move the file to Trash across your synced devices. You can restore it from Sync → Recently Deleted."
+                    color: Theme.muted
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 4
+                    spacing: 10
+                    Item { Layout.fillWidth: true }
+                    ActionBtn {
+                        text: "Cancel"
+                        onClicked: root.pendingDeletePath = ""
+                    }
+                    ActionBtn {
+                        text: "Move to Trash"
+                        dangerSolid: true
+                        onClicked: {
+                            const p = root.pendingDeletePath;
+                            root.pendingDeletePath = "";
+                            Daemon.deleteFile(p);
+                        }
+                    }
                 }
             }
         }

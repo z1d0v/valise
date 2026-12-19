@@ -406,4 +406,74 @@ class CrossPlatformInteropTest {
             phoneData.deleteRecursively()
         }
     }
+
+    @Test
+    fun testRenameAndMoveSyncCleanlyBetweenAndroidAndRust() {
+        val rustBin = findRustValiseBinary()
+        assertTrue("Rust binary must be built before interop test", rustBin.exists())
+
+        val srvData = Files.createTempDirectory("lv-mv-srv").toFile()
+        val srvVault = File(srvData, "vault").apply { mkdirs() }
+        val phoneData = Files.createTempDirectory("lv-mv-phone").toFile()
+        val phoneVault = File(phoneData, "vault").apply { mkdirs() }
+
+        File(srvVault, "Inbox").mkdirs()
+        File(srvVault, "Archive").mkdirs()
+        File(srvVault, "Inbox/draft.txt").writeText("Quarterly board memo v1")
+
+        val syncPort = ServerSocket(0).use { it.localPort }
+        val apiPort = ServerSocket(0).use { it.localPort }
+        assertEquals(
+            0,
+            ProcessBuilder(rustBin.absolutePath, "--data-dir", srvData.absolutePath, "folder", "add", "vault", srvVault.absolutePath)
+                .redirectErrorStream(true).start().waitFor()
+        )
+        val daemon = ProcessBuilder(
+            rustBin.absolutePath, "--data-dir", srvData.absolutePath,
+            "daemon", "--name", "omarchy-srv", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
+        ).redirectErrorStream(true).start()
+
+        try {
+            var ready = false
+            for (i in 0 until 40) {
+                try {
+                    java.net.Socket("127.0.0.1", syncPort).close()
+                    ready = true
+                    break
+                } catch (_: Exception) {
+                    Thread.sleep(100)
+                }
+            }
+            assertTrue(ready)
+
+            val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
+            val phoneStore = VaultStore(File(phoneData, "state.json"))
+            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+            val engine = SyncEngine(phoneId, "android-phone", phoneStore)
+
+            // 1. Initial catalog sync (draft.txt stays uncached on Android!)
+            val r1 = engine.syncWithPeer("127.0.0.1", syncPort, trustPeerNow = true, selectiveCatalogOnly = true)
+            assertTrue(r1.trusted)
+            assertTrue(!File(phoneVault, "Inbox/draft.txt").exists())
+
+            // 2. Rename and move uncached file on Android -> sync back to Rust (zero re-download, Rust reuses local chunks!)
+            val renamed = engine.renameDriveEntry("Inbox/draft.txt", "final.txt")
+            assertEquals("Inbox/final.txt", renamed)
+            val moved = engine.moveDriveEntry("Inbox/final.txt", "Archive")
+            assertEquals("Archive/final.txt", moved)
+
+            val r2 = engine.syncWithPeer("127.0.0.1", syncPort, trustPeerNow = false, selectiveCatalogOnly = true)
+            assertTrue(r2.trusted)
+
+            // Rust server now has Archive/final.txt with exact content and removed Inbox/draft.txt!
+            assertTrue(File(srvVault, "Archive/final.txt").isFile)
+            assertEquals("Quarterly board memo v1", File(srvVault, "Archive/final.txt").readText())
+            assertTrue(!File(srvVault, "Inbox/draft.txt").exists())
+        } finally {
+            daemon.destroyForcibly()
+            daemon.waitFor()
+            srvData.deleteRecursively()
+            phoneData.deleteRecursively()
+        }
+    }
 }

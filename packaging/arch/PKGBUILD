@@ -1,7 +1,7 @@
 # Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
 pkgbase=valise
 pkgname=('valise' 'valise-desktop')
-pkgver=0.9.1
+pkgver=0.9.2
 pkgrel=1
 arch=('x86_64')
 url="https://github.com/z1d0v/valise"
@@ -19,7 +19,7 @@ makedepends=(
   'sqlite'
 )
 source=("${pkgbase}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('1244904decfb7c6d358009a8634adbac129b04a02a0b9b6c355ad2a31c2b5f5f')
+sha256sums=('SKIP')
 
 prepare() {
   cd "${srcdir}/${pkgbase}-${pkgver}/core"

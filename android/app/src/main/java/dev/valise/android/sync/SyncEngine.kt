@@ -230,6 +230,160 @@ class SyncEngine(
     }
 
     /**
+     * List all active directory relative paths (including "" for root) for the Move-to picker.
+     */
+    fun listAllFolderPaths(): List<String> {
+        val folder = primaryVaultFolder() ?: return listOf("")
+        val root = File(folder.localPath)
+        val dirs = linkedSetOf("")
+        for (rec in store.listFiles(folder.folderId)) {
+            if (rec.deleted) continue
+            if (rec.isDirEntry()) {
+                dirs.add(rec.relPath.trim('/'))
+            } else if ('/' in rec.relPath) {
+                var p = rec.relPath.substringBeforeLast('/')
+                while (p.isNotEmpty()) {
+                    dirs.add(p)
+                    p = p.substringBeforeLast('/', "")
+                }
+            }
+        }
+        root.walkTopDown()
+            .onEnter { dir ->
+                dir == root || (dir.name != TRASH_DIR && dir.name != STAGE_DIR && !dir.name.startsWith(TMP_PREFIX))
+            }
+            .filter { it != root && it.isDirectory }
+            .forEach { d ->
+                val rel = d.relativeTo(root).path.replace('\\', '/').trim('/')
+                if (rel.isNotEmpty()) dirs.add(rel)
+            }
+        return dirs.sorted()
+    }
+
+    /**
+     * Rename a file or folder in-place (preserves chunks for zero-retransfer dedup across peers).
+     */
+    fun renameDriveEntry(oldRelPath: String, newName: String): String {
+        val cleanOld = oldRelPath.trim('/')
+        val cleanName = newName.trim().replace("/", "_").replace("\\", "_")
+        require(cleanOld.isNotEmpty() && cleanName.isNotEmpty() && cleanName != "." && cleanName != "..") {
+            "Invalid name"
+        }
+        val parent = cleanOld.substringBeforeLast('/', "")
+        val newRel = if (parent.isEmpty()) cleanName else "$parent/$cleanName"
+        if (newRel == cleanOld) return newRel
+        return relocateDriveEntry(cleanOld, newRel)
+    }
+
+    /**
+     * Move a file or folder into `targetDirRel` ("" for Drive root).
+     */
+    fun moveDriveEntry(oldRelPath: String, targetDirRel: String): String {
+        val cleanOld = oldRelPath.trim('/')
+        val cleanTarget = targetDirRel.trim('/')
+        require(cleanOld.isNotEmpty()) { "Invalid source path" }
+        val baseName = cleanOld.substringAfterLast('/')
+        val newRel = if (cleanTarget.isEmpty()) baseName else "$cleanTarget/$baseName"
+        if (newRel == cleanOld) return newRel
+        require(newRel != cleanOld && !newRel.startsWith("$cleanOld/")) {
+            "Cannot move a folder into itself"
+        }
+        return relocateDriveEntry(cleanOld, newRel)
+    }
+
+    private fun relocateDriveEntry(cleanOld: String, cleanNew: String): String {
+        val folder = primaryVaultFolder() ?: throw IllegalStateException("Vault not initialized")
+        val root = File(folder.localPath)
+        val src = safeResolve(root, cleanOld)
+        val dst = safeResolve(root, cleanNew)
+        val existingFiles = store.listFiles(folder.folderId)
+        val existingByPath = existingFiles.associateBy { it.relPath }
+
+        val targetExists = dst.exists() || existingByPath[cleanNew]?.let { !it.deleted } == true
+        require(!targetExists) { "An item named '${cleanNew.substringAfterLast('/')}' already exists there" }
+
+        val matching = existingFiles.filter { !it.deleted && (it.relPath == cleanOld || it.relPath.startsWith("$cleanOld/")) }
+        val isDir = src.isDirectory || matching.any { it.relPath == cleanOld && it.isDirEntry() } ||
+            matching.any { it.relPath.startsWith("$cleanOld/") }
+
+        // 1. Move local file or directory on disk if cached/present locally
+        if (src.exists()) {
+            dst.parentFile?.mkdirs()
+            if (!src.renameTo(dst)) {
+                if (src.isDirectory) {
+                    src.copyRecursively(dst, overwrite = true)
+                    src.deleteRecursively()
+                } else {
+                    src.copyTo(dst, overwrite = true)
+                    src.delete()
+                }
+            }
+        } else if (isDir) {
+            dst.mkdirs()
+        }
+
+        // 2. Update catalog records with new paths + tombstones for old paths (zero-cost chunk dedup on peer!)
+        val pins = store.listPinnedPaths()
+        if (matching.isNotEmpty()) {
+            for (rec in matching) {
+                val mappedRel = cleanNew + rec.relPath.removePrefix(cleanOld)
+                val prevAtDest = existingByPath[mappedRel]
+                val nextDestVer = if (prevAtDest != null) {
+                    incrementVv(prevAtDest.version, identity.deviceId)
+                } else {
+                    mapOf(identity.deviceId to 1L)
+                }
+                store.upsertFile(
+                    folder.folderId,
+                    rec.copy(
+                        relPath = mappedRel,
+                        deleted = false,
+                        version = nextDestVer,
+                        modifiedBy = identity.deviceId
+                    )
+                )
+                store.upsertFile(
+                    folder.folderId,
+                    rec.copy(
+                        deleted = true,
+                        size = 0L,
+                        fileHash = "",
+                        chunks = emptyList(),
+                        version = incrementVv(rec.version, identity.deviceId),
+                        modifiedBy = identity.deviceId
+                    )
+                )
+                if (rec.relPath in pins) {
+                    store.setPinned(rec.relPath, false)
+                    store.setPinned(mappedRel, true)
+                }
+            }
+        } else if (isDir) {
+            // Local empty dir not yet scanned
+            store.upsertFile(
+                folder.folderId,
+                FileRecord(
+                    relPath = cleanNew,
+                    size = 0L,
+                    mtimeMs = dst.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    mode = DIR_MODE,
+                    deleted = false,
+                    fileHash = DIR_MARKER_HASH,
+                    chunks = emptyList(),
+                    version = mapOf(identity.deviceId to 1L),
+                    modifiedBy = identity.deviceId
+                )
+            )
+        }
+        if (cleanOld in pins) {
+            store.setPinned(cleanOld, false)
+            store.setPinned(cleanNew, true)
+        }
+        store.logEvent("move", "Moved $cleanOld → $cleanNew")
+        return cleanNew
+    }
+
+    /**
      * Scans only locally present files in the vault.
      * Note: Uncached catalog-only entries (remote files not yet downloaded on Android) are NOT treated as deletions!
      */
@@ -704,7 +858,10 @@ class SyncEngine(
                 emptyList()
             } else {
                 store.listFiles(folder.folderId).filter {
-                    it.deleted || (it.isDirEntry() && safeResolve(root, it.relPath).isDirectory) || safeResolve(root, it.relPath).isFile
+                    it.deleted ||
+                        (it.isDirEntry() && safeResolve(root, it.relPath).isDirectory) ||
+                        safeResolve(root, it.relPath).isFile ||
+                        it.modifiedBy == identity.deviceId
                 }
             }
             sendCtrl(enc, mapOf("type" to "folder_index", "folder_id" to folder.folderId, "entries" to entries))

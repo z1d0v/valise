@@ -187,6 +187,8 @@ object LocalStorageExporter {
     fun clearOpenTempCache(context: Context) {
         val tmpDir = File(context.cacheDir, "open_tmp")
         if (tmpDir.exists()) tmpDir.deleteRecursively()
+        val pdfDir = File(context.cacheDir, "pdf_tmp")
+        if (pdfDir.exists()) pdfDir.deleteRecursively()
     }
 
     fun openCachedFile(context: Context, file: File, fileCrypto: EncryptedFileStore? = null) {
