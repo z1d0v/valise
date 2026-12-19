@@ -2521,22 +2521,6 @@ ApplicationWindow {
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true
-                                        Text { text: "Source"; color: Theme.muted; font.pixelSize: 12 }
-                                        Item { Layout.fillWidth: true }
-                                        Text {
-                                            text: "github.com/z1d0v/valise ›"
-                                            color: Theme.foreground
-                                            font.family: "monospace"
-                                            font.pixelSize: 11
-                                            MouseArea {
-                                                anchors.fill: parent
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: Qt.openUrlExternally("https://github.com/z1d0v/valise")
-                                            }
-                                        }
-                                    }
-                                    RowLayout {
-                                        Layout.fillWidth: true
                                         Text { text: "Privacy"; color: Theme.muted; font.pixelSize: 12 }
                                         Item { Layout.fillWidth: true }
                                         Text { text: "100% local · Zero cloud or tracking"; color: Theme.foreground; font.family: "monospace"; font.pixelSize: 11 }

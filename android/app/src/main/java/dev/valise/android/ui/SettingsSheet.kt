@@ -306,20 +306,13 @@ fun ValiseSettingsSheet(
                 )
                 HorizontalDivider(thickness = 0.8.dp, color = ValiseColors.Border)
                 AboutMetaRow(
-                    label = "Source",
-                    value = "github.com/z1d0v/valise",
-                    accentValue = false,
-                    onClick = { runCatching { uriHandler.openUri("https://github.com/z1d0v/valise") } }
-                )
-                HorizontalDivider(thickness = 0.8.dp, color = ValiseColors.Border)
-                AboutMetaRow(
                     label = "Privacy",
                     value = "100% local · Zero cloud or tracking"
                 )
                 HorizontalDivider(thickness = 0.8.dp, color = ValiseColors.Border)
                 AboutMetaRow(
                     label = "Encryption",
-                    value = if (hardwareIdentity) "Noise v2 · Hardware Keystore" else "Noise v2 · P-256 AES-GCM"
+                    value = if (hardwareIdentity) "Protocol v3 · Hardware Keystore" else "Protocol v3 · P-256 AES-GCM"
                 )
                 HorizontalDivider(thickness = 0.8.dp, color = ValiseColors.Border)
                 AboutMetaRow(
