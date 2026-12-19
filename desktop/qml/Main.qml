@@ -1315,7 +1315,9 @@ ApplicationWindow {
                                                     font.pixelSize: 14
                                                     font.weight: Font.DemiBold
                                                     elide: Text.ElideRight
-                                                    Layout.maximumWidth: parent.width - (livePeer ? 56 : 0)
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    Layout.maximumWidth: implicitWidth
                                                 }
                                                 Rectangle {
                                                     visible: !!livePeer
@@ -1332,6 +1334,7 @@ ApplicationWindow {
                                                         font.weight: Font.DemiBold
                                                     }
                                                 }
+                                                Item { Layout.fillWidth: true }
                                             }
                                             Text {
                                                 text: livePeer
