@@ -284,6 +284,95 @@ pub fn delete_drive_item(root: &Path, rel_path: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn rename_drive_item(root: &Path, rel_path: &str, new_name: &str) -> Result<String> {
+    let clean_old = rel_path.trim_matches('/');
+    let safe_old = validate_rel(clean_old)?;
+    let clean_name = new_name.trim().replace('/', "_").replace('\\', "_");
+    if clean_name.is_empty() || clean_name == "." || clean_name == ".." {
+        bail!("Invalid name");
+    }
+    let parent = clean_old.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let new_rel = if parent.is_empty() {
+        clean_name
+    } else {
+        format!("{parent}/{clean_name}")
+    };
+    if new_rel == clean_old {
+        return Ok(new_rel);
+    }
+    let safe_new = validate_rel(&new_rel)?;
+    let src = root.join(&safe_old);
+    let dst = root.join(&safe_new);
+    if !src.exists() {
+        bail!("Item not found");
+    }
+    if dst.exists() {
+        bail!("An item with that name already exists");
+    }
+    fs::rename(&src, &dst)?;
+    Ok(new_rel)
+}
+
+pub fn move_drive_item(root: &Path, rel_path: &str, target_dir: &str) -> Result<String> {
+    let clean_old = rel_path.trim_matches('/');
+    let safe_old = validate_rel(clean_old)?;
+    let clean_target = target_dir.trim_matches('/');
+    let base_name = clean_old.rsplit_once('/').map(|(_, n)| n).unwrap_or(clean_old);
+    let new_rel = if clean_target.is_empty() {
+        base_name.to_string()
+    } else {
+        format!("{clean_target}/{base_name}")
+    };
+    if new_rel == clean_old {
+        return Ok(new_rel);
+    }
+    if new_rel.starts_with(&format!("{clean_old}/")) {
+        bail!("Cannot move a folder into itself");
+    }
+    let safe_new = validate_rel(&new_rel)?;
+    let src = root.join(&safe_old);
+    let dst = root.join(&safe_new);
+    if !src.exists() {
+        bail!("Item not found");
+    }
+    if dst.exists() {
+        bail!("An item named '{base_name}' already exists there");
+    }
+    if let Some(p) = dst.parent() {
+        fs::create_dir_all(p)?;
+    }
+    fs::rename(&src, &dst)?;
+    Ok(new_rel)
+}
+
+pub fn list_all_drive_dirs(root: &Path) -> Result<Vec<String>> {
+    let mut dirs = vec![String::new()];
+    if !root.exists() {
+        return Ok(dirs);
+    }
+    let patterns = load_ignore_patterns(root);
+    for entry in WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !is_internal_name(&name)
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        if let Some(rel) = normalize_rel_path(root, entry.path()) {
+            if !is_ignored(&rel, &patterns) {
+                dirs.push(rel);
+            }
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
 fn load_ignore_patterns(root: &Path) -> Vec<String> {
     let ignore_file = root.join(".valiseignore");
     let Ok(text) = fs::read_to_string(ignore_file) else {

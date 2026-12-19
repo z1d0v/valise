@@ -10,8 +10,9 @@ use crate::crypto::format_device_id;
 use crate::daemon::{DaemonHandle, SyncHealth};
 use crate::mdns::list_local_ipv4_interfaces;
 use crate::scanner::{
-    create_drive_dir, delete_drive_item, empty_trash, import_into_drive, list_conflicts,
-    list_drive_dir, list_trash, resolve_conflict, restore_trash_item, ConflictItem, TrashItem,
+    create_drive_dir, delete_drive_item, empty_trash, import_into_drive, list_all_drive_dirs,
+    list_conflicts, list_drive_dir, list_trash, move_drive_item, rename_drive_item,
+    resolve_conflict, restore_trash_item, ConflictItem, TrashItem,
 };
 use crate::sync::TransferProgress;
 
@@ -87,6 +88,18 @@ struct ImportReq {
 #[derive(Deserialize)]
 struct DeleteFileReq {
     rel_path: String,
+}
+
+#[derive(Deserialize)]
+struct RenameFileReq {
+    rel_path: String,
+    new_name: String,
+}
+
+#[derive(Deserialize)]
+struct MoveFileReq {
+    rel_path: String,
+    target_dir: String,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +311,41 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
             }
             Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
         },
+        ("GET", "/api/files/dirs") => {
+            let root = daemon.primary_vault_root();
+            match list_all_drive_dirs(&root) {
+                Ok(dirs) => send_json(&mut stream, 200, json!({ "dirs": dirs })).await?,
+                Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+            }
+        }
+        ("POST", "/api/files/rename") => match serde_json::from_slice::<RenameFileReq>(body) {
+            Ok(req) => {
+                let root = daemon.primary_vault_root();
+                match rename_drive_item(&root, &req.rel_path, &req.new_name) {
+                    Ok(new_rel) => {
+                        daemon.rescan_all_folders();
+                        daemon.trigger_mesh_relay();
+                        send_json(&mut stream, 200, json!({ "ok": true, "rel_path": new_rel })).await?
+                    }
+                    Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+                }
+            }
+            Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+        },
+        ("POST", "/api/files/move") => match serde_json::from_slice::<MoveFileReq>(body) {
+            Ok(req) => {
+                let root = daemon.primary_vault_root();
+                match move_drive_item(&root, &req.rel_path, &req.target_dir) {
+                    Ok(new_rel) => {
+                        daemon.rescan_all_folders();
+                        daemon.trigger_mesh_relay();
+                        send_json(&mut stream, 200, json!({ "ok": true, "rel_path": new_rel })).await?
+                    }
+                    Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+                }
+            }
+            Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,
+        },
         // === Conflicts & Trash ===
         ("GET", "/api/conflicts") => {
             let items = list_conflicts(&daemon.db).unwrap_or_default();
@@ -330,6 +378,8 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
                 &req.trash_id,
             ) {
                 Ok(restored) => {
+                    daemon.rescan_all_folders();
+                    daemon.trigger_mesh_relay();
                     send_json(&mut stream, 200, json!({ "ok": true, "restored": restored })).await?
                 }
                 Err(e) => send_json(&mut stream, 400, json!({ "error": e.to_string() })).await?,

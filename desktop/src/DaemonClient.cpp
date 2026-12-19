@@ -345,9 +345,51 @@ void DaemonClient::deleteFile(const QString &relPath) {
              true);
 }
 
+void DaemonClient::renameFile(const QString &relPath, const QString &newName) {
+    const QString clean = newName.trimmed();
+    if (clean.isEmpty()) return;
+    postJson(QStringLiteral("/api/files/rename"),
+             {{QStringLiteral("rel_path"), relPath},
+              {QStringLiteral("new_name"), clean}},
+             QStringLiteral("Renamed to ") + clean,
+             true);
+}
+
+void DaemonClient::moveFile(const QString &relPath, const QString &targetDir) {
+    const QString destLabel = targetDir.isEmpty() ? QStringLiteral("My Files") : targetDir.section(QLatin1Char('/'), -1);
+    postJson(QStringLiteral("/api/files/move"),
+             {{QStringLiteral("rel_path"), relPath},
+              {QStringLiteral("target_dir"), targetDir}},
+             QStringLiteral("Moved to ") + destLabel,
+             true);
+}
+
+void DaemonClient::refreshAllFolders() {
+    auto *reply = m_nam.get(QNetworkRequest(QUrl(m_apiBase + QStringLiteral("/api/files/dirs"))));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) return;
+        const auto doc = QJsonDocument::fromJson(reply->readAll());
+        if (!doc.isObject()) return;
+        QStringList dirs;
+        for (const auto &v : doc.object().value(QStringLiteral("dirs")).toArray()) {
+            dirs.append(v.toString());
+        }
+        if (dirs != m_allFolders) {
+            m_allFolders = dirs;
+            emit allFoldersChanged();
+        }
+    });
+}
+
 void DaemonClient::openDriveItem(const QString &relPath) {
     if (m_vaultRoot.isEmpty()) return;
     openLocalPath(QDir(m_vaultRoot).filePath(relPath));
+}
+
+void DaemonClient::openVaultFolder() {
+    if (m_vaultRoot.isEmpty()) return;
+    openLocalPath(m_vaultRoot);
 }
 
 QString DaemonClient::driveItemUrl(const QString &relPath) const {
@@ -443,6 +485,13 @@ void DaemonClient::restoreTrash(const QString &folderId, const QString &trashId)
     postJson(QStringLiteral("/api/trash/restore"),
              {{QStringLiteral("folder_id"), folderId}, {QStringLiteral("trash_id"), trashId}},
              QStringLiteral("Restored to Files"),
+             true);
+}
+
+void DaemonClient::emptyTrash(const QString &folderId) {
+    postJson(QStringLiteral("/api/trash/empty"),
+             {{QStringLiteral("folder_id"), folderId}},
+             QStringLiteral("Trash emptied"),
              true);
 }
 

@@ -35,6 +35,7 @@ class DaemonClient : public QObject {
     Q_PROPERTY(QString currentPath READ currentPath NOTIFY filesChanged)
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY filesChanged)
     Q_PROPERTY(QVariantList fileEntries READ fileEntries NOTIFY filesChanged)
+    Q_PROPERTY(QStringList allFolders READ allFolders NOTIFY allFoldersChanged)
     Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
     Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
 
@@ -65,6 +66,7 @@ public:
     QString currentPath() const { return m_currentPath; }
     QString searchQuery() const { return m_searchQuery; }
     QVariantList fileEntries() const { return m_fileEntries; }
+    QStringList allFolders() const { return m_allFolders; }
     QString toastMessage() const { return m_toastMessage; }
     QString appVersion() const {
 #ifdef VALISE_VERSION
@@ -85,7 +87,11 @@ public:
     Q_INVOKABLE void importUrls(const QVariantList &urls);
     Q_INVOKABLE void importFolderUrl(const QString &urlStr);
     Q_INVOKABLE void deleteFile(const QString &relPath);
+    Q_INVOKABLE void renameFile(const QString &relPath, const QString &newName);
+    Q_INVOKABLE void moveFile(const QString &relPath, const QString &targetDir);
+    Q_INVOKABLE void refreshAllFolders();
     Q_INVOKABLE void openDriveItem(const QString &relPath);
+    Q_INVOKABLE void openVaultFolder();
     Q_INVOKABLE QString driveItemUrl(const QString &relPath) const;
     Q_INVOKABLE void openLocalPath(const QString &path);
     Q_INVOKABLE void setDiscoverable(bool enabled);
@@ -99,6 +105,7 @@ public:
     Q_INVOKABLE void removePeer(const QString &deviceId);
     Q_INVOKABLE void resolveConflict(const QString &folderId, const QString &conflictRelPath, const QString &strategy);
     Q_INVOKABLE void restoreTrash(const QString &folderId, const QString &trashId);
+    Q_INVOKABLE void emptyTrash(const QString &folderId);
     Q_INVOKABLE void startWifiDirect();
     Q_INVOKABLE void stopWifiDirect();
     Q_INVOKABLE void copyText(const QString &text);
@@ -117,6 +124,7 @@ signals:
     void trashChanged();
     void eventsChanged();
     void filesChanged();
+    void allFoldersChanged();
     void toastChanged();
 
 private:
@@ -157,5 +165,6 @@ private:
     QString m_currentPath;
     QString m_searchQuery;
     QVariantList m_fileEntries;
+    QStringList m_allFolders;
     QString m_toastMessage;
 };
