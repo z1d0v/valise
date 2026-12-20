@@ -75,6 +75,72 @@ fn clear_progress(handle: &Option<ProgressHandle>) {
     );
 }
 
+#[derive(Default)]
+pub struct PeerLockMap {
+    locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl PeerLockMap {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn get_or_create(&self, peer_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Ok(r) = self.locks.read() {
+            if let Some(m) = r.get(peer_id) {
+                return m.clone();
+            }
+        }
+        let mut w = self.locks.write().unwrap();
+        w.entry(peer_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn is_busy(&self, peer_id: &str) -> bool {
+        let lock = {
+            let Ok(r) = self.locks.read() else {
+                return false;
+            };
+            r.get(peer_id).cloned()
+        };
+        match lock {
+            Some(m) => m.try_lock().is_err(),
+            None => false,
+        }
+    }
+
+    pub fn try_acquire_outbound(&self, peer_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.get_or_create(peer_id).try_lock_owned().ok()
+    }
+
+    pub async fn acquire_inbound(
+        &self,
+        local_device_id: &str,
+        peer_id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = self.get_or_create(peer_id);
+        if let Ok(guard) = lock.clone().try_lock_owned() {
+            return Ok(guard);
+        }
+        // Deterministic simultaneous-dial tie-breaker: larger ID yields its inbound immediately
+        // so the smaller ID's outbound closes and releases its lock, avoiding AB-BA deadlock.
+        if local_device_id > peer_id {
+            bail!("session already active with peer {peer_id}");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), lock.lock_owned())
+            .await
+            .map_err(|_| anyhow!("session already active with peer {peer_id}"))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SyncSessionOptions {
+    pub progress: Option<ProgressHandle>,
+    pub peer_locks: Option<Arc<PeerLockMap>>,
+    pub fs_commit_lock: Option<Arc<std::sync::Mutex<()>>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionSummary {
     pub peer_id: String,
@@ -188,13 +254,59 @@ fn stage_chunk_path(stage_dir: &Path, hash: &str) -> Result<PathBuf> {
     Ok(stage_dir.join(format!("{hash}.chk")))
 }
 
-fn has_valid_staged_chunk(stage_dir: &Path, hash: &str, expected_len: u32) -> bool {
-    let Ok(p) = stage_chunk_path(stage_dir, hash) else {
-        return false;
-    };
-    fs::metadata(&p)
-        .map(|m| m.is_file() && m.len() == expected_len as u64)
-        .unwrap_or(false)
+fn find_valid_staged_chunk(
+    peer_stage_dir: &Path,
+    stage_root: &Path,
+    hash: &str,
+    expected_len: u32,
+) -> Option<PathBuf> {
+    if let Ok(p) = stage_chunk_path(peer_stage_dir, hash) {
+        if fs::metadata(&p)
+            .map(|m| m.is_file() && m.len() == expected_len as u64)
+            .unwrap_or(false)
+        {
+            return Some(p);
+        }
+    }
+    if let Ok(p) = stage_chunk_path(stage_root, hash) {
+        if fs::metadata(&p)
+            .map(|m| m.is_file() && m.len() == expected_len as u64)
+            .unwrap_or(false)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn read_chunk_from_stage_or_local(
+    peer_stage_dir: &Path,
+    stage_root: &Path,
+    local_chunks: &HashMap<String, (String, ChunkMeta)>,
+    root: &Path,
+    hash: &str,
+) -> Result<Vec<u8>> {
+    let peer_staged = stage_chunk_path(peer_stage_dir, hash)?;
+    if peer_staged.exists() {
+        return Ok(fs::read(&peer_staged)?);
+    }
+    let root_staged = stage_chunk_path(stage_root, hash)?;
+    if root_staged.exists() {
+        return Ok(fs::read(&root_staged)?);
+    }
+    if let Some((src_rel, meta)) = local_chunks.get(hash) {
+        return read_chunk_slice(&root.join(src_rel), meta.offset, meta.len);
+    }
+    Err(anyhow!("missing chunk {hash}"))
+}
+
+fn remove_staged_chunk(peer_stage_dir: &Path, stage_root: &Path, hash: &str) {
+    if let Ok(p) = stage_chunk_path(peer_stage_dir, hash) {
+        let _ = fs::remove_file(p);
+    }
+    if let Ok(p) = stage_chunk_path(stage_root, hash) {
+        let _ = fs::remove_file(p);
+    }
 }
 
 fn write_staged_chunk(stage_dir: &Path, hash: &str, data: &[u8]) -> Result<()> {
@@ -280,7 +392,213 @@ fn check_or_record_trust(
     Ok(None)
 }
 
-/// Pulling role: disk-streaming, resumable, zero-OOM batched block puller.
+async fn scan_folder_locked(
+    db: &StateDb,
+    folder: &FolderRecord,
+    local_device_id: &str,
+    fs_commit_lock: &Option<Arc<std::sync::Mutex<()>>>,
+) {
+    let db = db.clone();
+    let folder = folder.clone();
+    let dev_id = local_device_id.to_string();
+    let lock = fs_commit_lock.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _guard = lock.as_ref().and_then(|m| m.lock().ok());
+        let _ = scan_folder(&db, &folder, &dev_id);
+    })
+    .await;
+}
+
+struct PendingPullFile {
+    remote: FileEntryWire,
+    existing_local: Option<FileRecord>,
+    is_conflict: bool,
+    local_copy_src: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_and_commit_file(
+    folder: &FolderRecord,
+    root: &Path,
+    db: &StateDb,
+    local_device_id: &str,
+    peer_id: &str,
+    pf: PendingPullFile,
+    peer_stage_dir: &Path,
+    stage_root: &Path,
+    local_chunks: &HashMap<String, (String, ChunkMeta)>,
+    fs_commit_lock: &Option<Arc<std::sync::Mutex<()>>>,
+    conflicts: &mut usize,
+    files_pulled: &mut usize,
+    assembled_in_folder: &mut usize,
+) -> Result<String> {
+    let PendingPullFile {
+        remote,
+        existing_local,
+        is_conflict,
+        local_copy_src,
+    } = pf;
+
+    let target_rel = if is_conflict {
+        let local = existing_local.as_ref().unwrap();
+        let remote_wins =
+            (remote.mtime_ms, &remote.modified_by) > (local.mtime_ms, &local.modified_by);
+        if remote_wins {
+            let conflict_rel = make_conflict_rel_path(&local.rel_path, local_device_id);
+            let src = root.join(&local.rel_path);
+            let dst = root.join(&conflict_rel);
+            if src.exists() {
+                if let Some(p) = dst.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::copy(&src, &dst)?;
+            }
+            let mut conflict_rec = local.clone();
+            conflict_rec.rel_path = conflict_rel.clone();
+            conflict_rec.chunks = db.get_file_chunks(&folder.folder_id, &local.rel_path)?;
+            conflict_rec.version = {
+                let mut v = std::collections::BTreeMap::new();
+                v.insert(local_device_id.to_string(), 1u64);
+                v
+            };
+            conflict_rec.updated_at = now_ms();
+            db.upsert_file(&conflict_rec)?;
+            *conflicts += 1;
+            let _ = db.log_event(
+                "conflict",
+                &folder.folder_id,
+                peer_id,
+                &format!(
+                    "Conflict on {} -> saved local copy as {}",
+                    remote.rel_path, conflict_rel
+                ),
+            );
+            remote.rel_path.clone()
+        } else {
+            let kept_v = increment_vv(
+                &merge_vv(&local.version, &remote.version),
+                local_device_id,
+            );
+            db.update_file_version(
+                &folder.folder_id,
+                &local.rel_path,
+                &kept_v,
+                local_device_id,
+            )?;
+
+            let conflict_rel = make_conflict_rel_path(&remote.rel_path, &remote.modified_by);
+            *conflicts += 1;
+            let _ = db.log_event(
+                "conflict",
+                &folder.folder_id,
+                peer_id,
+                &format!(
+                    "Conflict on {} -> saved remote copy as {}",
+                    remote.rel_path, conflict_rel
+                ),
+            );
+            conflict_rel
+        }
+    } else {
+        remote.rel_path.clone()
+    };
+
+    let dst_path = root.join(validate_safe_rel_path(&target_rel)?);
+    if let Some(parent) = dst_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!("{}{}", TMP_PREFIX, uuid::Uuid::new_v4().simple());
+    let tmp_path = dst_path.parent().unwrap_or(root).join(tmp_name);
+
+    let final_chunks = if let Some(ref src_rel) = local_copy_src {
+        let src_path = root.join(validate_safe_rel_path(src_rel)?);
+        fs::copy(&src_path, &tmp_path)
+            .with_context(|| format!("failed local dedup copy from {}", src_path.display()))?;
+        db.get_file_chunks(&folder.folder_id, src_rel)?
+    } else {
+        let mut out = File::create(&tmp_path)
+            .with_context(|| format!("failed creating temp file {}", tmp_path.display()))?;
+        let mut full_hasher = DigestContext::new(&SHA256);
+        for c in &remote.chunks {
+            let chunk_bytes = read_chunk_from_stage_or_local(
+                peer_stage_dir,
+                stage_root,
+                local_chunks,
+                root,
+                &c.hash,
+            )?;
+            full_hasher.update(&chunk_bytes);
+            out.write_all(&chunk_bytes)?;
+        }
+        out.sync_all()?;
+        drop(out);
+
+        let assembled_hash = hex::encode(full_hasher.finish().as_ref());
+        if assembled_hash != remote.file_hash {
+            let _ = fs::remove_file(&tmp_path);
+            bail!(
+                "integrity mismatch assembling {}: expected {}, got {}",
+                target_rel,
+                remote.file_hash,
+                assembled_hash
+            );
+        }
+        remote.chunks
+    };
+
+    set_file_mtime(&tmp_path, remote.mtime_ms);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if remote.mode != 0 {
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(remote.mode));
+        }
+    }
+
+    let final_version = if is_conflict && target_rel == remote.rel_path {
+        let local = existing_local.as_ref().unwrap();
+        increment_vv(&merge_vv(&local.version, &remote.version), local_device_id)
+    } else if is_conflict {
+        let mut v = std::collections::BTreeMap::new();
+        v.insert(local_device_id.to_string(), 1);
+        v
+    } else {
+        remote.version.clone()
+    };
+
+    // Commit rename + SQLite row atomically with respect to folder scans so inotify never
+    // observes an untracked file between fs::rename and db.upsert_file.
+    {
+        let _guard = fs_commit_lock.as_ref().and_then(|m| m.lock().ok());
+        fs::rename(&tmp_path, &dst_path)?;
+        db.upsert_file(&FileRecord {
+            folder_id: folder.folder_id.clone(),
+            rel_path: target_rel.clone(),
+            size: remote.size,
+            mtime_ms: remote.mtime_ms,
+            mode: remote.mode,
+            deleted: false,
+            file_hash: remote.file_hash,
+            chunks: final_chunks,
+            version: final_version,
+            modified_by: remote.modified_by,
+            updated_at: now_ms(),
+        })?;
+    }
+
+    *files_pulled += 1;
+    *assembled_in_folder += 1;
+    let _ = db.log_event(
+        "pull",
+        &folder.folder_id,
+        peer_id,
+        &format!("Synced {}", target_rel),
+    );
+    Ok(target_rel)
+}
+
+/// Pulling role: disk-streaming, resumable, incremental file-by-file batched block puller.
+#[allow(clippy::too_many_arguments)]
 async fn run_pull_phase(
     stream: &mut EncryptedStream,
     db: &StateDb,
@@ -289,6 +607,7 @@ async fn run_pull_phase(
     peer_name: &str,
     shared_folders: &[FolderRecord],
     progress: &Option<ProgressHandle>,
+    fs_commit_lock: &Option<Arc<std::sync::Mutex<()>>>,
 ) -> Result<(usize, usize, usize, u64, usize)> {
     let mut files_pulled = 0usize;
     let mut files_deleted = 0usize;
@@ -352,7 +671,8 @@ async fn run_pull_phase(
             .map(|r| (r.rel_path.clone(), r))
             .collect();
         let root = PathBuf::from(&folder.local_path);
-        let stage_dir = root.join(STAGE_DIR_NAME);
+        let stage_root = root.join(STAGE_DIR_NAME);
+        let peer_stage_dir = stage_root.join(peer_id);
 
         // Exact content-hash index of existing local files (instant local copy for renames/moves!)
         let mut local_by_hash: HashMap<String, String> = HashMap::new();
@@ -370,32 +690,45 @@ async fn run_pull_phase(
             }
         }
 
-        enum Action {
-            PullLive(FileEntryWire, Option<FileRecord>, bool, Option<String>), // optional local_copy_src_rel
-            ApplyDelete(FileEntryWire),
-            InsertTombstone(FileRecord),
-            UpdateVersionOnly(String, crate::protocol::VersionVector, String),
-        }
-
-        let mut actions = Vec::new();
+        let mut dir_actions: Vec<(FileEntryWire, Option<FileRecord>)> = Vec::new();
+        let mut immediate_files: Vec<PendingPullFile> = Vec::new();
+        let mut wire_files: Vec<PendingPullFile> = Vec::new();
+        let mut delete_actions: Vec<FileEntryWire> = Vec::new();
+        let mut tombstones: Vec<FileRecord> = Vec::new();
+        let mut version_updates: Vec<(String, crate::protocol::VersionVector, String)> = Vec::new();
         let mut need_chunks_paths: Vec<String> = Vec::new();
         let mut need_chunks_seen: HashSet<String> = HashSet::new();
 
         let mut queue_pull = |remote: FileEntryWire,
                               existing: Option<FileRecord>,
-                              is_conflict: bool,
-                              actions: &mut Vec<Action>| {
-            let local_copy = if !is_dir_wire(&remote) && remote.size > 0 {
+                              is_conflict: bool| {
+            if is_dir_wire(&remote) {
+                dir_actions.push((remote, existing));
+                return;
+            }
+            let local_copy = if remote.size > 0 {
                 local_by_hash.get(&remote.file_hash).cloned()
             } else {
                 None
             };
-            if !is_dir_wire(&remote) && remote.size > 0 && local_copy.is_none() {
+            if remote.size == 0 || local_copy.is_some() {
+                immediate_files.push(PendingPullFile {
+                    remote,
+                    existing_local: existing,
+                    is_conflict,
+                    local_copy_src: local_copy,
+                });
+            } else {
                 if need_chunks_seen.insert(remote.rel_path.clone()) {
                     need_chunks_paths.push(remote.rel_path.clone());
                 }
+                wire_files.push(PendingPullFile {
+                    remote,
+                    existing_local: existing,
+                    is_conflict,
+                    local_copy_src: None,
+                });
             }
-            actions.push(Action::PullLive(remote, existing, is_conflict, local_copy));
         };
 
         for remote in remote_entries {
@@ -405,7 +738,7 @@ async fn run_pull_phase(
             match local_map.get(&remote.rel_path) {
                 None => {
                     if remote.deleted {
-                        actions.push(Action::InsertTombstone(FileRecord {
+                        tombstones.push(FileRecord {
                             folder_id: folder.folder_id.clone(),
                             rel_path: remote.rel_path,
                             size: 0,
@@ -417,16 +750,16 @@ async fn run_pull_phase(
                             version: remote.version,
                             modified_by: remote.modified_by,
                             updated_at: now_ms(),
-                        }));
+                        });
                     } else {
-                        queue_pull(remote, None, false, &mut actions);
+                        queue_pull(remote, None, false);
                     }
                 }
                 Some(local) => {
                     if local.deleted == remote.deleted && local.file_hash == remote.file_hash {
                         let merged = merge_vv(&local.version, &remote.version);
                         if merged != local.version {
-                            actions.push(Action::UpdateVersionOnly(
+                            version_updates.push((
                                 local.rel_path.clone(),
                                 merged,
                                 local.modified_by.clone(),
@@ -439,31 +772,109 @@ async fn run_pull_phase(
                         VvOrdering::Equal | VvOrdering::LocalDominates => {}
                         VvOrdering::RemoteDominates => {
                             if remote.deleted {
-                                actions.push(Action::ApplyDelete(remote));
+                                delete_actions.push(remote);
                             } else {
-                                queue_pull(remote, Some(local.clone()), false, &mut actions);
+                                queue_pull(remote, Some(local.clone()), false);
                             }
                         }
                         VvOrdering::Concurrent => {
                             if local.deleted && !remote.deleted {
-                                queue_pull(remote, Some(local.clone()), false, &mut actions);
+                                queue_pull(remote, Some(local.clone()), false);
                             } else if !local.deleted && remote.deleted {
                                 let next_v = increment_vv(
                                     &merge_vv(&local.version, &remote.version),
                                     local_device_id,
                                 );
-                                actions.push(Action::UpdateVersionOnly(
+                                version_updates.push((
                                     local.rel_path.clone(),
                                     next_v,
                                     local_device_id.to_string(),
                                 ));
                             } else {
-                                queue_pull(remote, Some(local.clone()), true, &mut actions);
+                                queue_pull(remote, Some(local.clone()), true);
                             }
                         }
                     }
                 }
             }
+        }
+
+        let live_files_total = immediate_files.len() + wire_files.len();
+        let mut assembled_in_folder = 0usize;
+
+        // 1b. Materialize metadata updates & full directory hierarchy IMMEDIATELY so folders
+        // appear right away in second 1 instead of waiting for bulk chunk transfers!
+        for rec in tombstones {
+            db.upsert_file(&rec)?;
+        }
+        for (rel, ver, mod_by) in version_updates {
+            db.update_file_version(&folder.folder_id, &rel, &ver, &mod_by)?;
+        }
+        dir_actions.sort_by(|a, b| a.0.rel_path.len().cmp(&b.0.rel_path.len()));
+        for (remote, existing_local) in dir_actions {
+            let dst_path = root.join(validate_safe_rel_path(&remote.rel_path)?);
+            let final_version = match existing_local.as_ref() {
+                Some(local) => merge_vv(&local.version, &remote.version),
+                None => remote.version.clone(),
+            };
+            {
+                let _guard = fs_commit_lock.as_ref().and_then(|m| m.lock().ok());
+                fs::create_dir_all(&dst_path)?;
+                db.upsert_file(&FileRecord {
+                    folder_id: folder.folder_id.clone(),
+                    rel_path: remote.rel_path.clone(),
+                    size: 0,
+                    mtime_ms: remote.mtime_ms,
+                    mode: DIR_MODE,
+                    deleted: false,
+                    file_hash: DIR_MARKER_HASH.to_string(),
+                    chunks: Vec::new(),
+                    version: final_version,
+                    modified_by: remote.modified_by,
+                    updated_at: now_ms(),
+                })?;
+            }
+            let _ = db.log_event(
+                "pull",
+                &folder.folder_id,
+                peer_id,
+                &format!("Synced folder {}", remote.rel_path),
+            );
+        }
+
+        // Materialize 0-byte files & local-hash dedup copies immediately before wire transfers
+        let empty_local_chunks: HashMap<String, (String, ChunkMeta)> = HashMap::new();
+        for pf in immediate_files {
+            let target_rel = assemble_and_commit_file(
+                folder,
+                &root,
+                db,
+                local_device_id,
+                peer_id,
+                pf,
+                &peer_stage_dir,
+                &stage_root,
+                &empty_local_chunks,
+                fs_commit_lock,
+                &mut conflicts,
+                &mut files_pulled,
+                &mut assembled_in_folder,
+            )?;
+            set_progress(
+                progress,
+                TransferProgress {
+                    active: true,
+                    phase: "pulling".into(),
+                    peer_name: peer_name.to_string(),
+                    folder_id: folder.folder_id.clone(),
+                    current_file: target_rel,
+                    files_done: assembled_in_folder,
+                    files_total: live_files_total,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    speed_bps: 0,
+                },
+            );
         }
 
         // 2. Lazily fetch chunk lists ONLY for files we genuinely need to download over the wire
@@ -494,6 +905,15 @@ async fn run_pull_phase(
             }
         }
 
+        // Sort wire downloads smallest-first so documents & photos appear immediately in the first
+        // seconds while large video/archive files stream smoothly afterward.
+        wire_files.sort_by(|a, b| {
+            a.remote
+                .size
+                .cmp(&b.remote.size)
+                .then_with(|| a.remote.rel_path.cmp(&b.remote.rel_path))
+        });
+
         // Attach received chunk lists and build local_chunks ONLY if we have wire downloads
         let local_chunks: HashMap<String, (String, ChunkMeta)> = if need_chunks_paths.is_empty() {
             HashMap::new()
@@ -501,38 +921,134 @@ async fn run_pull_phase(
             build_chunk_index(db, &folder.folder_id)?
         };
 
+        // Pre-stage any cross-file shared local chunks whose source file is also being overwritten
+        // or deleted in this session so incremental assembly can never clobber a shared source.
+        let mut mutated_paths: HashSet<String> = HashSet::new();
+        for pf in &wire_files {
+            mutated_paths.insert(pf.remote.rel_path.clone());
+        }
+        for del in &delete_actions {
+            mutated_paths.insert(del.rel_path.clone());
+        }
+
+        let mut pending_files: Vec<Option<PendingPullFile>> = Vec::with_capacity(wire_files.len());
+        let mut file_staged_hashes: Vec<Vec<String>> = Vec::with_capacity(wire_files.len());
+        let mut remaining_missing: Vec<usize> = vec![0usize; wire_files.len()];
+        let mut hash_to_files: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut staged_refcount: HashMap<String, usize> = HashMap::new();
         let mut needed_hashes: Vec<String> = Vec::new();
         let mut needed_seen: HashSet<String> = HashSet::new();
+        let mut resumed_seen: HashSet<String> = HashSet::new();
         let mut bytes_total = 0u64;
-        let mut live_files_total = 0usize;
 
-        for action in &mut actions {
-            if let Action::PullLive(remote, _, _, local_copy_src) = action {
-                if !is_dir_wire(remote) {
-                    live_files_total += 1;
+        for (idx, mut pf) in wire_files.into_iter().enumerate() {
+            if let Some(ch) = remote_chunks_map.remove(&pf.remote.rel_path) {
+                pf.remote.chunks = ch;
+            }
+            let mut seen_in_file: HashSet<String> = HashSet::new();
+            let mut staged_for_this_file: Vec<String> = Vec::new();
+            for c in &pf.remote.chunks {
+                if !seen_in_file.insert(c.hash.clone()) {
+                    continue;
                 }
-                if !is_dir_wire(remote) && remote.size > 0 && local_copy_src.is_none() {
-                    if let Some(ch) = remote_chunks_map.remove(&remote.rel_path) {
-                        remote.chunks = ch;
+                if find_valid_staged_chunk(&peer_stage_dir, &stage_root, &c.hash, c.len).is_some() {
+                    if resumed_seen.insert(c.hash.clone()) {
+                        resumed_chunks += 1;
                     }
-                    for c in &remote.chunks {
-                        if local_chunks.contains_key(&c.hash) {
+                    *staged_refcount.entry(c.hash.clone()).or_insert(0) += 1;
+                    staged_for_this_file.push(c.hash.clone());
+                    continue;
+                }
+                if let Some((src_rel, meta)) = local_chunks.get(&c.hash) {
+                    if src_rel != &pf.remote.rel_path && mutated_paths.contains(src_rel) {
+                        if let Ok(bytes) =
+                            read_chunk_slice(&root.join(src_rel), meta.offset, meta.len)
+                        {
+                            write_staged_chunk(&peer_stage_dir, &c.hash, &bytes)?;
+                            *staged_refcount.entry(c.hash.clone()).or_insert(0) += 1;
+                            staged_for_this_file.push(c.hash.clone());
                             continue;
                         }
-                        if has_valid_staged_chunk(&stage_dir, &c.hash, c.len) {
-                            resumed_chunks += 1;
-                            continue;
-                        }
-                        if needed_seen.insert(c.hash.clone()) {
-                            needed_hashes.push(c.hash.clone());
-                            bytes_total += c.len as u64;
-                        }
+                    } else {
+                        continue;
                     }
+                }
+                remaining_missing[idx] += 1;
+                hash_to_files.entry(c.hash.clone()).or_default().push(idx);
+                *staged_refcount.entry(c.hash.clone()).or_insert(0) += 1;
+                staged_for_this_file.push(c.hash.clone());
+                if needed_seen.insert(c.hash.clone()) {
+                    needed_hashes.push(c.hash.clone());
+                    bytes_total += c.len as u64;
+                }
+            }
+            pending_files.push(Some(pf));
+            file_staged_hashes.push(staged_for_this_file);
+        }
+
+        // Helper to release staged chunks whose last dependent file has finished assembling.
+        let release_staged_for_file = |hashes: &[String],
+                                       refcounts: &mut HashMap<String, usize>,
+                                       peer_stage_dir: &Path,
+                                       stage_root: &Path| {
+            for h in hashes {
+                if let Some(cnt) = refcounts.get_mut(h) {
+                    if *cnt <= 1 {
+                        refcounts.remove(h);
+                        remove_staged_chunk(peer_stage_dir, stage_root, h);
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+            }
+        };
+
+        // Immediately assemble any files whose chunks were already 100% present locally/staged
+        for idx in 0..pending_files.len() {
+            if remaining_missing[idx] == 0 {
+                if let Some(pf) = pending_files[idx].take() {
+                    let target_rel = assemble_and_commit_file(
+                        folder,
+                        &root,
+                        db,
+                        local_device_id,
+                        peer_id,
+                        pf,
+                        &peer_stage_dir,
+                        &stage_root,
+                        &local_chunks,
+                        fs_commit_lock,
+                        &mut conflicts,
+                        &mut files_pulled,
+                        &mut assembled_in_folder,
+                    )?;
+                    release_staged_for_file(
+                        &file_staged_hashes[idx],
+                        &mut staged_refcount,
+                        &peer_stage_dir,
+                        &stage_root,
+                    );
+                    set_progress(
+                        progress,
+                        TransferProgress {
+                            active: true,
+                            phase: "pulling".into(),
+                            peer_name: peer_name.to_string(),
+                            folder_id: folder.folder_id.clone(),
+                            current_file: target_rel,
+                            files_done: assembled_in_folder,
+                            files_total: live_files_total,
+                            bytes_done: 0,
+                            bytes_total,
+                            speed_bps: 0,
+                        },
+                    );
                 }
             }
         }
 
-        // Stream missing chunks directly to disk staging directory in bounded batches
+        // Stream missing chunks directly to per-peer staging dir and assemble each file the instant
+        // its final chunk arrives — keeping visible progress live and temp disk usage minimal!
         let mut folder_bytes_done = 0u64;
         for batch in needed_hashes.chunks(BLOCK_BATCH_SIZE) {
             send_ctrl(
@@ -554,9 +1070,49 @@ async fn run_pull_phase(
                     if actual != hash {
                         bail!("corrupted block received: expected {hash}, got {actual}");
                     }
-                    write_staged_chunk(&stage_dir, &hash, &data)?;
+                    write_staged_chunk(&peer_stage_dir, &hash, &data)?;
                     bytes_received += data.len() as u64;
                     folder_bytes_done += data.len() as u64;
+
+                    let mut active_label: Option<String> = None;
+                    if let Some(waiters) = hash_to_files.remove(&hash) {
+                        for file_idx in waiters {
+                            if active_label.is_none() {
+                                if let Some(ref pf) = pending_files[file_idx] {
+                                    active_label = Some(pf.remote.rel_path.clone());
+                                }
+                            }
+                            remaining_missing[file_idx] =
+                                remaining_missing[file_idx].saturating_sub(1);
+                            if remaining_missing[file_idx] == 0 {
+                                if let Some(pf) = pending_files[file_idx].take() {
+                                    let target_rel = assemble_and_commit_file(
+                                        folder,
+                                        &root,
+                                        db,
+                                        local_device_id,
+                                        peer_id,
+                                        pf,
+                                        &peer_stage_dir,
+                                        &stage_root,
+                                        &local_chunks,
+                                        fs_commit_lock,
+                                        &mut conflicts,
+                                        &mut files_pulled,
+                                        &mut assembled_in_folder,
+                                    )?;
+                                    release_staged_for_file(
+                                        &file_staged_hashes[file_idx],
+                                        &mut staged_refcount,
+                                        &peer_stage_dir,
+                                        &stage_root,
+                                    );
+                                    active_label = Some(target_rel);
+                                }
+                            }
+                        }
+                    }
+
                     let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
                     set_progress(
                         progress,
@@ -565,8 +1121,10 @@ async fn run_pull_phase(
                             phase: "pulling".into(),
                             peer_name: peer_name.to_string(),
                             folder_id: folder.folder_id.clone(),
-                            current_file: format!("Streaming chunks ({} files)", live_files_total),
-                            files_done: files_pulled,
+                            current_file: active_label.unwrap_or_else(|| {
+                                format!("Syncing ({}/{})", assembled_in_folder, live_files_total)
+                            }),
+                            files_done: assembled_in_folder,
                             files_total: live_files_total,
                             bytes_done: folder_bytes_done,
                             bytes_total,
@@ -578,7 +1136,9 @@ async fn run_pull_phase(
                     match msg {
                         ControlMsg::BlocksComplete { .. } => break,
                         ControlMsg::Error { message } => bail!("peer block error: {message}"),
-                        other => bail!("unexpected control frame during block transfer: {:?}", other),
+                        other => {
+                            bail!("unexpected control frame during block transfer: {:?}", other)
+                        }
                     }
                 }
             }
@@ -595,254 +1155,39 @@ async fn run_pull_phase(
         .await?;
         let _ = recv_ctrl(stream).await?; // BlocksComplete sentinel ack
 
-        let get_chunk = |hash: &str| -> Result<Vec<u8>> {
-            let staged = stage_chunk_path(&stage_dir, hash)?;
-            if staged.exists() {
-                return Ok(fs::read(&staged)?);
-            }
-            if let Some((src_rel, meta)) = local_chunks.get(hash) {
-                return read_chunk_slice(&root.join(src_rel), meta.offset, meta.len);
-            }
-            Err(anyhow!("missing chunk {hash}"))
-        };
-
-        let mut assembled_in_folder = 0usize;
-        let mut delete_actions: Vec<FileEntryWire> = Vec::new();
-        for action in actions {
-            match action {
-                Action::InsertTombstone(rec) => {
-                    db.upsert_file(&rec)?;
-                }
-                Action::UpdateVersionOnly(rel, ver, mod_by) => {
-                    db.update_file_version(&folder.folder_id, &rel, &ver, &mod_by)?;
-                }
-                Action::ApplyDelete(remote) => {
-                    delete_actions.push(remote);
-                }
-                Action::PullLive(remote, existing_local, is_conflict, local_copy_src) => {
-                    if is_dir_wire(&remote) {
-                        let dst_path = root.join(validate_safe_rel_path(&remote.rel_path)?);
-                        fs::create_dir_all(&dst_path)?;
-                        let final_version = match existing_local.as_ref() {
-                            Some(local) => merge_vv(&local.version, &remote.version),
-                            None => remote.version.clone(),
-                        };
-                        db.upsert_file(&FileRecord {
-                            folder_id: folder.folder_id.clone(),
-                            rel_path: remote.rel_path.clone(),
-                            size: 0,
-                            mtime_ms: remote.mtime_ms,
-                            mode: DIR_MODE,
-                            deleted: false,
-                            file_hash: DIR_MARKER_HASH.to_string(),
-                            chunks: Vec::new(),
-                            version: final_version,
-                            modified_by: remote.modified_by,
-                            updated_at: now_ms(),
-                        })?;
-                        let _ = db.log_event(
-                            "pull",
-                            &folder.folder_id,
-                            peer_id,
-                            &format!("Synced folder {}", remote.rel_path),
-                        );
-                        continue;
-                    }
-                    let target_rel = if is_conflict {
-                        let local = existing_local.as_ref().unwrap();
-                        let remote_wins = (remote.mtime_ms, &remote.modified_by)
-                            > (local.mtime_ms, &local.modified_by);
-                        if remote_wins {
-                            let conflict_rel =
-                                make_conflict_rel_path(&local.rel_path, local_device_id);
-                            let src = root.join(&local.rel_path);
-                            let dst = root.join(&conflict_rel);
-                            if src.exists() {
-                                if let Some(p) = dst.parent() {
-                                    fs::create_dir_all(p)?;
-                                }
-                                fs::copy(&src, &dst)?;
-                            }
-                            let mut conflict_rec = local.clone();
-                            conflict_rec.rel_path = conflict_rel.clone();
-                            conflict_rec.chunks =
-                                db.get_file_chunks(&folder.folder_id, &local.rel_path)?;
-                            conflict_rec.version = {
-                                let mut v = std::collections::BTreeMap::new();
-                                v.insert(local_device_id.to_string(), 1u64);
-                                v
-                            };
-                            conflict_rec.updated_at = now_ms();
-                            db.upsert_file(&conflict_rec)?;
-                            conflicts += 1;
-                            let _ = db.log_event(
-                                "conflict",
-                                &folder.folder_id,
-                                peer_id,
-                                &format!(
-                                    "Conflict on {} -> saved local copy as {}",
-                                    remote.rel_path, conflict_rel
-                                ),
-                            );
-                            remote.rel_path.clone()
-                        } else {
-                            let kept_v = increment_vv(
-                                &merge_vv(&local.version, &remote.version),
-                                local_device_id,
-                            );
-                            db.update_file_version(
-                                &folder.folder_id,
-                                &local.rel_path,
-                                &kept_v,
-                                local_device_id,
-                            )?;
-
-                            let conflict_rel =
-                                make_conflict_rel_path(&remote.rel_path, &remote.modified_by);
-                            conflicts += 1;
-                            let _ = db.log_event(
-                                "conflict",
-                                &folder.folder_id,
-                                peer_id,
-                                &format!(
-                                    "Conflict on {} -> saved remote copy as {}",
-                                    remote.rel_path, conflict_rel
-                                ),
-                            );
-                            conflict_rel
-                        }
-                    } else {
-                        remote.rel_path.clone()
-                    };
-
-                    set_progress(
-                        progress,
-                        TransferProgress {
-                            active: true,
-                            phase: "pulling".into(),
-                            peer_name: peer_name.to_string(),
-                            folder_id: folder.folder_id.clone(),
-                            current_file: target_rel.clone(),
-                            files_done: assembled_in_folder,
-                            files_total: live_files_total,
-                            bytes_done: folder_bytes_done,
-                            bytes_total,
-                            speed_bps: (bytes_received as f64
-                                / started_at.elapsed().as_secs_f64().max(0.05))
-                                as u64,
-                        },
-                    );
-
-                    let dst_path = root.join(validate_safe_rel_path(&target_rel)?);
-                    if let Some(parent) = dst_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let tmp_name = format!("{}{}", TMP_PREFIX, uuid::Uuid::new_v4().simple());
-                    let tmp_path = dst_path.parent().unwrap_or(&root).join(tmp_name);
-
-                    let final_chunks = if let Some(ref src_rel) = local_copy_src {
-                        let src_path = root.join(validate_safe_rel_path(src_rel)?);
-                        fs::copy(&src_path, &tmp_path).with_context(|| {
-                            format!("failed local dedup copy from {}", src_path.display())
-                        })?;
-                        db.get_file_chunks(&folder.folder_id, src_rel)?
-                    } else {
-                        let mut out = File::create(&tmp_path).with_context(|| {
-                            format!("failed creating temp file {}", tmp_path.display())
-                        })?;
-                        let mut full_hasher = DigestContext::new(&SHA256);
-                        for c in &remote.chunks {
-                            let chunk_bytes = get_chunk(&c.hash)?;
-                            full_hasher.update(&chunk_bytes);
-                            out.write_all(&chunk_bytes)?;
-                        }
-                        out.sync_all()?;
-                        drop(out);
-
-                        let assembled_hash = hex::encode(full_hasher.finish().as_ref());
-                        if assembled_hash != remote.file_hash {
-                            let _ = fs::remove_file(&tmp_path);
-                            bail!(
-                                "integrity mismatch assembling {}: expected {}, got {}",
-                                target_rel,
-                                remote.file_hash,
-                                assembled_hash
-                            );
-                        }
-                        remote.chunks
-                    };
-
-                    set_file_mtime(&tmp_path, remote.mtime_ms);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if remote.mode != 0 {
-                            let _ = fs::set_permissions(
-                                &tmp_path,
-                                fs::Permissions::from_mode(remote.mode),
-                            );
-                        }
-                    }
-                    fs::rename(&tmp_path, &dst_path)?;
-
-                    let final_version = if is_conflict && target_rel == remote.rel_path {
-                        let local = existing_local.as_ref().unwrap();
-                        increment_vv(&merge_vv(&local.version, &remote.version), local_device_id)
-                    } else if is_conflict {
-                        let mut v = std::collections::BTreeMap::new();
-                        v.insert(local_device_id.to_string(), 1);
-                        v
-                    } else {
-                        remote.version.clone()
-                    };
-
-                    db.upsert_file(&FileRecord {
-                        folder_id: folder.folder_id.clone(),
-                        rel_path: target_rel.clone(),
-                        size: remote.size,
-                        mtime_ms: remote.mtime_ms,
-                        mode: remote.mode,
-                        deleted: false,
-                        file_hash: remote.file_hash,
-                        chunks: final_chunks,
-                        version: final_version,
-                        modified_by: remote.modified_by,
-                        updated_at: now_ms(),
-                    })?;
-                    files_pulled += 1;
-                    assembled_in_folder += 1;
-                    let _ = db.log_event(
-                        "pull",
-                        &folder.folder_id,
-                        peer_id,
-                        &format!("Synced {}", target_rel),
-                    );
-                }
-            }
+        // Verify no file was left incomplete (e.g., if peer reported missing chunks)
+        if let Some(pf) = pending_files.into_iter().flatten().next() {
+            bail!(
+                "missing chunk(s) from peer while syncing {}",
+                pf.remote.rel_path
+            );
         }
 
         // Apply deletes deepest-path-first so files inside a deleted folder are trashed before removing the empty directory.
         delete_actions.sort_by(|a, b| b.rel_path.len().cmp(&a.rel_path.len()));
         for remote in delete_actions {
             let dst_path = root.join(validate_safe_rel_path(&remote.rel_path)?);
-            if is_dir_wire(&remote) || dst_path.is_dir() {
-                let _ = fs::remove_dir(&dst_path);
-            } else {
-                move_to_trash(&root, &remote.rel_path)?;
+            {
+                let _guard = fs_commit_lock.as_ref().and_then(|m| m.lock().ok());
+                if is_dir_wire(&remote) || dst_path.is_dir() {
+                    let _ = fs::remove_dir(&dst_path);
+                } else {
+                    move_to_trash(&root, &remote.rel_path)?;
+                }
+                db.upsert_file(&FileRecord {
+                    folder_id: folder.folder_id.clone(),
+                    rel_path: remote.rel_path.clone(),
+                    size: 0,
+                    mtime_ms: remote.mtime_ms,
+                    mode: remote.mode,
+                    deleted: true,
+                    file_hash: String::new(),
+                    chunks: Vec::new(),
+                    version: remote.version,
+                    modified_by: remote.modified_by,
+                    updated_at: now_ms(),
+                })?;
             }
-            db.upsert_file(&FileRecord {
-                folder_id: folder.folder_id.clone(),
-                rel_path: remote.rel_path.clone(),
-                size: 0,
-                mtime_ms: remote.mtime_ms,
-                mode: remote.mode,
-                deleted: true,
-                file_hash: String::new(),
-                chunks: Vec::new(),
-                version: remote.version,
-                modified_by: remote.modified_by,
-                updated_at: now_ms(),
-            })?;
             files_deleted += 1;
             let _ = db.log_event(
                 "delete",
@@ -852,10 +1197,9 @@ async fn run_pull_phase(
             );
         }
 
-        // Clean staging dir after successful folder pull
-        if stage_dir.exists() {
-            let _ = fs::remove_dir_all(&stage_dir);
-        }
+        // Clean empty staging dirs without disturbing any concurrent peer's active staging subdir
+        let _ = fs::remove_dir(&peer_stage_dir);
+        let _ = fs::remove_dir(&stage_root);
     }
 
     send_ctrl(
@@ -886,12 +1230,13 @@ async fn run_push_phase(
     peer_name: &str,
     shared_folders: &[FolderRecord],
     progress: &Option<ProgressHandle>,
+    fs_commit_lock: &Option<Arc<std::sync::Mutex<()>>>,
 ) -> Result<(usize, u64)> {
     let mut bytes_sent = 0u64;
     let started_at = Instant::now();
 
     for folder in shared_folders {
-        let _ = scan_folder(db, folder, local_device_id);
+        scan_folder_locked(db, folder, local_device_id, fs_commit_lock).await;
         let entries: Vec<FileEntryWire> = if folder.sync_mode == "receive_only" {
             Vec::new()
         } else {
@@ -937,13 +1282,16 @@ async fn run_push_phase(
         };
 
         let mut chunk_index: HashMap<String, (String, ChunkMeta)> = HashMap::new();
+        let mut expected_push_bytes = 0u64;
+        let push_files_total = req_chunk_paths.len();
         let mut full_index_loaded = false;
         for rel_path in &req_chunk_paths {
             let chunks = db.get_file_chunks(&folder.folder_id, rel_path)?;
             for c in &chunks {
-                chunk_index
-                    .entry(c.hash.clone())
-                    .or_insert_with(|| (rel_path.clone(), c.clone()));
+                if !chunk_index.contains_key(&c.hash) {
+                    expected_push_bytes += c.len as u64;
+                    chunk_index.insert(c.hash.clone(), (rel_path.clone(), c.clone()));
+                }
             }
             for batch in chunks.chunks(CHUNK_LIST_BATCH_SIZE) {
                 send_ctrl(
@@ -966,6 +1314,7 @@ async fn run_push_phase(
         .await?;
 
         let root = PathBuf::from(&folder.local_path);
+        let mut touched_push_files: HashSet<String> = HashSet::new();
 
         // 3. Stream requested blocks in bounded batches
         loop {
@@ -1006,6 +1355,7 @@ async fn run_push_phase(
                             let frame = encode_block_frame(&hash, &bytes);
                             stream.write_frame(FRAME_TYPE_BLOCK, &frame).await?;
                             sent_count += 1;
+                            touched_push_files.insert(rel_path.clone());
                             let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
                             set_progress(
                                 progress,
@@ -1015,10 +1365,10 @@ async fn run_push_phase(
                                     peer_name: peer_name.to_string(),
                                     folder_id: folder.folder_id.clone(),
                                     current_file: rel_path.clone(),
-                                    files_done: sent_count,
-                                    files_total: sent_count,
+                                    files_done: touched_push_files.len(),
+                                    files_total: push_files_total.max(touched_push_files.len()),
                                     bytes_done: bytes_sent,
-                                    bytes_total: bytes_sent,
+                                    bytes_total: expected_push_bytes.max(bytes_sent),
                                     speed_bps: (bytes_sent as f64 / elapsed) as u64,
                                 },
                             );
@@ -1057,8 +1407,15 @@ pub async fn handle_incoming_session(
     db: &StateDb,
     pairing_mode_open: bool,
 ) -> Result<SessionSummary> {
-    handle_incoming_session_with_progress(stream, identity, device_name, db, pairing_mode_open, None)
-        .await
+    handle_incoming_session_with_options(
+        stream,
+        identity,
+        device_name,
+        db,
+        pairing_mode_open,
+        SyncSessionOptions::default(),
+    )
+    .await
 }
 
 pub async fn handle_incoming_session_with_progress(
@@ -1069,10 +1426,34 @@ pub async fn handle_incoming_session_with_progress(
     pairing_mode_open: bool,
     progress: Option<ProgressHandle>,
 ) -> Result<SessionSummary> {
+    handle_incoming_session_with_options(
+        stream,
+        identity,
+        device_name,
+        db,
+        pairing_mode_open,
+        SyncSessionOptions {
+            progress,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn handle_incoming_session_with_options(
+    stream: TcpStream,
+    identity: &DeviceIdentity,
+    device_name: &str,
+    db: &StateDb,
+    pairing_mode_open: bool,
+    opts: SyncSessionOptions,
+) -> Result<SessionSummary> {
     let remote_addr = stream
         .peer_addr()
         .map(|a| format!("{}:{}", a.ip(), crate::DEFAULT_SYNC_PORT))
         .unwrap_or_else(|_| "unknown".into());
+    // Handshake and trust negotiation run completely lock-free so pairing requests and
+    // sessions from other devices NEVER stall behind a multi-GB transfer to a different peer.
     let (mut enc, peer_info) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         handshake_server(stream, identity, device_name),
@@ -1121,6 +1502,14 @@ pub async fn handle_incoming_session_with_progress(
     summary.trusted = true;
     let peer = trusted_peer.unwrap();
 
+    // Per-peer lock: different peers sync fully concurrently; duplicate connections from the
+    // exact same peer serialize cleanly without AB-BA deadlock.
+    let _peer_guard = if let Some(ref locks) = opts.peer_locks {
+        Some(locks.acquire_inbound(&identity.device_id, &peer.device_id).await?)
+    } else {
+        None
+    };
+
     let my_folders = filter_offered_folders(db, &peer)?;
     let client_folders = match recv_ctrl(&mut enc).await? {
         ControlMsg::FolderList { folders } => folders,
@@ -1150,7 +1539,7 @@ pub async fn handle_incoming_session_with_progress(
 
     let res = async {
         set_progress(
-            &progress,
+            &opts.progress,
             TransferProgress {
                 active: true,
                 phase: "syncing".into(),
@@ -1166,7 +1555,8 @@ pub async fn handle_incoming_session_with_progress(
             &identity.device_id,
             &peer.device_name,
             &shared,
-            &progress,
+            &opts.progress,
+            &opts.fs_commit_lock,
         )
         .await?;
         let (pulled, deleted, conflicts, bytes_received, resumed) = run_pull_phase(
@@ -1176,14 +1566,23 @@ pub async fn handle_incoming_session_with_progress(
             &peer.device_id,
             &peer.device_name,
             &shared,
-            &progress,
+            &opts.progress,
+            &opts.fs_commit_lock,
         )
         .await?;
-        Ok::<_, anyhow::Error>((pushed, bytes_sent, pulled, deleted, conflicts, bytes_received, resumed))
+        Ok::<_, anyhow::Error>((
+            pushed,
+            bytes_sent,
+            pulled,
+            deleted,
+            conflicts,
+            bytes_received,
+            resumed,
+        ))
     }
     .await;
 
-    clear_progress(&progress);
+    clear_progress(&opts.progress);
     let (pushed, bytes_sent, pulled, deleted, conflicts, bytes_received, resumed) = res?;
     summary.files_pushed = pushed;
     summary.bytes_sent = bytes_sent;
@@ -1202,7 +1601,15 @@ pub async fn sync_with_peer(
     db: &StateDb,
     trust_peer_now: bool,
 ) -> Result<SessionSummary> {
-    sync_with_peer_progress(addr, identity, device_name, db, trust_peer_now, None).await
+    sync_with_peer_with_options(
+        addr,
+        identity,
+        device_name,
+        db,
+        trust_peer_now,
+        SyncSessionOptions::default(),
+    )
+    .await
 }
 
 pub async fn sync_with_peer_progress(
@@ -1212,6 +1619,28 @@ pub async fn sync_with_peer_progress(
     db: &StateDb,
     trust_peer_now: bool,
     progress: Option<ProgressHandle>,
+) -> Result<SessionSummary> {
+    sync_with_peer_with_options(
+        addr,
+        identity,
+        device_name,
+        db,
+        trust_peer_now,
+        SyncSessionOptions {
+            progress,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn sync_with_peer_with_options(
+    addr: &str,
+    identity: &DeviceIdentity,
+    device_name: &str,
+    db: &StateDb,
+    trust_peer_now: bool,
+    opts: SyncSessionOptions,
 ) -> Result<SessionSummary> {
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(4),
@@ -1268,6 +1697,17 @@ pub async fn sync_with_peer_progress(
     summary.trusted = true;
     let peer = trusted_peer.unwrap();
 
+    // Per-peer outbound lock: non-blocking so duplicate dials to an already-syncing peer
+    // exit cleanly without blocking other peers or deadlocking.
+    let _peer_guard = if let Some(ref locks) = opts.peer_locks {
+        match locks.try_acquire_outbound(&peer.device_id) {
+            Some(g) => Some(g),
+            None => bail!("session already active with {}", peer.device_name),
+        }
+    } else {
+        None
+    };
+
     let my_folders = filter_offered_folders(db, &peer)?;
     send_ctrl(
         &mut enc,
@@ -1297,12 +1737,12 @@ pub async fn sync_with_peer_progress(
     shared.sort_by(|a, b| a.folder_id.cmp(&b.folder_id));
 
     for folder in &shared {
-        let _ = scan_folder(db, folder, &identity.device_id);
+        scan_folder_locked(db, folder, &identity.device_id, &opts.fs_commit_lock).await;
     }
 
     let res = async {
         set_progress(
-            &progress,
+            &opts.progress,
             TransferProgress {
                 active: true,
                 phase: "syncing".into(),
@@ -1319,7 +1759,8 @@ pub async fn sync_with_peer_progress(
             &peer.device_id,
             &peer.device_name,
             &shared,
-            &progress,
+            &opts.progress,
+            &opts.fs_commit_lock,
         )
         .await?;
         let (pushed, bytes_sent) = run_push_phase(
@@ -1328,14 +1769,23 @@ pub async fn sync_with_peer_progress(
             &identity.device_id,
             &peer.device_name,
             &shared,
-            &progress,
+            &opts.progress,
+            &opts.fs_commit_lock,
         )
         .await?;
-        Ok::<_, anyhow::Error>((pulled, deleted, conflicts, bytes_received, resumed, pushed, bytes_sent))
+        Ok::<_, anyhow::Error>((
+            pulled,
+            deleted,
+            conflicts,
+            bytes_received,
+            resumed,
+            pushed,
+            bytes_sent,
+        ))
     }
     .await;
 
-    clear_progress(&progress);
+    clear_progress(&opts.progress);
     let (pulled, deleted, conflicts, bytes_received, resumed, pushed, bytes_sent) = res?;
     summary.files_pulled = pulled;
     summary.files_deleted = deleted;
@@ -1743,5 +2193,171 @@ mod tests {
         assert!(v_b.join("archive_renamed.bin").is_file());
         assert!(!v_b.join("archive.bin").exists());
         assert_eq!(fs::read(v_b.join("archive_renamed.bin")).unwrap(), big);
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_multi_peer_sessions_and_lock_free_pairing() {
+        let d_hub = TempDir::new().unwrap();
+        let d_phone = TempDir::new().unwrap();
+        let d_new = TempDir::new().unwrap();
+        let v_hub = d_hub.path().join("vault");
+        let v_phone = d_phone.path().join("vault");
+        let v_new = d_new.path().join("vault");
+        fs::create_dir_all(v_hub.join("Notes")).unwrap();
+        fs::create_dir_all(&v_phone).unwrap();
+        fs::create_dir_all(&v_new).unwrap();
+        fs::write(v_hub.join("Notes/hello.txt"), b"concurrent ok").unwrap();
+
+        let id_hub = DeviceIdentity::load_or_generate(&d_hub.path().join("id.key")).unwrap();
+        let id_phone = DeviceIdentity::load_or_generate(&d_phone.path().join("id.key")).unwrap();
+        let id_new = DeviceIdentity::load_or_generate(&d_new.path().join("id.key")).unwrap();
+        let db_hub = StateDb::open(&d_hub.path().join("state.db")).unwrap();
+        let db_phone = StateDb::open(&d_phone.path().join("state.db")).unwrap();
+        let db_new = StateDb::open(&d_new.path().join("state.db")).unwrap();
+        db_hub.upsert_folder("vault", "Vault", v_hub.to_str().unwrap(), true, "send_receive").unwrap();
+        db_phone.upsert_folder("vault", "Vault", v_phone.to_str().unwrap(), true, "send_receive").unwrap();
+        db_new.upsert_folder("vault", "Vault", v_new.to_str().unwrap(), true, "send_receive").unwrap();
+
+        let peer_locks = PeerLockMap::new();
+        let fs_commit_lock = Arc::new(std::sync::Mutex::new(()));
+        // Simulate a long-running multi-GB sync holding the per-peer lock for another peer
+        let _slow_peer_guard = peer_locks
+            .try_acquire_outbound("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .expect("slow peer lock must acquire");
+        assert!(peer_locks.is_busy("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!peer_locks.is_busy(&id_phone.device_id));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        // Spawn a mini concurrent server handling two connections while slow_peer_guard stays held
+        let srv = tokio::spawn({
+            let db_hub = db_hub.clone();
+            let peer_locks = peer_locks.clone();
+            let fs_commit_lock = fs_commit_lock.clone();
+            async move {
+                // Connection 1: trusted phone syncs immediately even while slow_peer is locked
+                let (s1, _) = listener.accept().await.unwrap();
+                let opts1 = SyncSessionOptions {
+                    progress: None,
+                    peer_locks: Some(peer_locks.clone()),
+                    fs_commit_lock: Some(fs_commit_lock.clone()),
+                };
+                let r1 = handle_incoming_session_with_options(s1, &id_hub, "hub", &db_hub, true, opts1)
+                    .await
+                    .unwrap();
+
+                // Connection 2: unpaired device sends a pairing request without blocking
+                let (s2, _) = listener.accept().await.unwrap();
+                let opts2 = SyncSessionOptions {
+                    progress: None,
+                    peer_locks: Some(peer_locks.clone()),
+                    fs_commit_lock: Some(fs_commit_lock.clone()),
+                };
+                let r2 = handle_incoming_session_with_options(s2, &id_hub, "hub", &db_hub, false, opts2)
+                    .await
+                    .unwrap();
+                (r1, r2)
+            }
+        });
+
+        let phone_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sync_with_peer(&addr, &id_phone, "phone", &db_phone, true),
+        )
+        .await
+        .expect("phone sync must not block behind slow peer")
+        .unwrap();
+        assert!(phone_res.trusted);
+        assert_eq!(phone_res.files_pulled, 1);
+        assert_eq!(fs::read(v_phone.join("Notes/hello.txt")).unwrap(), b"concurrent ok");
+
+        let pair_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sync_with_peer(&addr, &id_new, "tablet", &db_new, true),
+        )
+        .await
+        .expect("pairing handshake must not block behind slow peer")
+        .unwrap();
+        assert!(!pair_res.trusted);
+        assert_eq!(db_hub.list_pending_pairs().unwrap().len(), 1);
+
+        let (srv_r1, srv_r2) = srv.await.unwrap();
+        assert!(srv_r1.trusted);
+        assert!(!srv_r2.trusted);
+    }
+
+    #[tokio::test]
+    async fn test_incremental_materialization_commits_folders_and_small_files_mid_sync() {
+        let d_a = TempDir::new().unwrap();
+        let d_b = TempDir::new().unwrap();
+        let v_a = d_a.path().join("vault");
+        let v_b = d_b.path().join("vault");
+        fs::create_dir_all(v_a.join("Docs/Nested")).unwrap();
+        fs::create_dir_all(v_a.join("Media")).unwrap();
+        fs::create_dir_all(&v_b).unwrap();
+
+        fs::write(v_a.join("Docs/Nested/note.txt"), b"small doc appears first").unwrap();
+        let mut big = vec![0u8; 3 * 1024 * 1024];
+        let mut x: u64 = 0x1122_3344_5566_7788;
+        for b in &mut big {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (x >> 56) as u8;
+        }
+        fs::write(v_a.join("Media/big.bin"), &big).unwrap();
+
+        let id_a = DeviceIdentity::load_or_generate(&d_a.path().join("id.key")).unwrap();
+        let id_b = DeviceIdentity::load_or_generate(&d_b.path().join("id.key")).unwrap();
+        let db_a = StateDb::open(&d_a.path().join("state.db")).unwrap();
+        let db_b = StateDb::open(&d_b.path().join("state.db")).unwrap();
+        db_a.upsert_folder("vault", "Vault", v_a.to_str().unwrap(), true, "send_receive").unwrap();
+        db_b.upsert_folder("vault", "Vault", v_b.to_str().unwrap(), true, "send_receive").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        // Verify Docs/Nested/note.txt materializes on disk while Media/big.bin is still streaming
+        let srv = tokio::spawn({
+            let db_a = db_a.clone();
+            async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let _ = handle_incoming_session(s, &id_a, "peer-a", &db_a, true).await;
+            }
+        });
+
+        let prog = new_progress_handle();
+        let seen_small_before_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poll_flag = seen_small_before_done.clone();
+        let poll_v_b = v_b.clone();
+        let poll_task = tokio::spawn(async move {
+            for _ in 0..2000 {
+                let small_exists = poll_v_b.join("Docs/Nested/note.txt").is_file();
+                let big_exists = poll_v_b.join("Media/big.bin").is_file();
+                if small_exists && !big_exists {
+                    poll_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                if big_exists {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+
+        let res = sync_with_peer_progress(&addr, &id_b, "peer-b", &db_b, true, Some(prog))
+            .await
+            .unwrap();
+        let _ = srv.await;
+        let _ = poll_task.await;
+
+        assert!(res.trusted);
+        assert_eq!(res.files_pulled, 2);
+        assert_eq!(fs::read(v_b.join("Docs/Nested/note.txt")).unwrap(), b"small doc appears first");
+        assert_eq!(fs::read(v_b.join("Media/big.bin")).unwrap(), big);
+        assert!(!v_b.join(STAGE_DIR_NAME).exists(), "stage dir must be removed after incremental GC");
+        assert!(
+            seen_small_before_done.load(std::sync::atomic::Ordering::SeqCst),
+            "Docs/Nested/note.txt must materialize on disk before Media/big.bin finishes"
+        );
     }
 }

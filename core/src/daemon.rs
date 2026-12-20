@@ -14,8 +14,8 @@ use crate::mdns::{run_mdns_service, DiscoveredPeer, LocalAdvertiseInfo};
 use crate::scanner::{scan_folder, scan_folder_with_progress};
 use crate::state::{now_ms, StateDb, TrustedPeer};
 use crate::sync::{
-    handle_incoming_session_with_progress, new_progress_handle, sync_with_peer_progress,
-    ProgressHandle, SessionSummary, TransferProgress,
+    handle_incoming_session_with_options, new_progress_handle, sync_with_peer_with_options,
+    PeerLockMap, ProgressHandle, SessionSummary, SyncSessionOptions, TransferProgress,
 };
 use crate::watcher::spawn_folder_watcher;
 use crate::wifi_direct::WifiDirectManager;
@@ -41,16 +41,39 @@ pub struct DaemonHandle {
     pub progress: ProgressHandle,
     pub cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
-    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    peer_locks: Arc<PeerLockMap>,
+    fs_commit_lock: Arc<std::sync::Mutex<()>>,
+    last_scan_ms: AtomicI64,
+    active_sessions: Arc<RwLock<HashMap<u64, ProgressHandle>>>,
+    next_session_id: AtomicU64,
     relay_tx: RwLock<Option<mpsc::UnboundedSender<()>>>,
     local_rev: AtomicU64,
     peer_synced_rev: RwLock<HashMap<String, u64>>,
     pending_paths: RwLock<HashMap<String, u64>>,
-    syncing_active: AtomicBool,
     last_sync_ok_ms: AtomicI64,
     pairing_until_ms: AtomicI64,
     discoverable_until_ms: AtomicI64,
     always_discoverable: AtomicBool,
+}
+
+struct SessionProgressGuard {
+    id: u64,
+    handle: ProgressHandle,
+    sessions: Arc<RwLock<HashMap<u64, ProgressHandle>>>,
+}
+
+impl SessionProgressGuard {
+    fn handle(&self) -> ProgressHandle {
+        self.handle.clone()
+    }
+}
+
+impl Drop for SessionProgressGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.sessions.write() {
+            map.remove(&self.id);
+        }
+    }
 }
 
 pub fn default_vault_dir() -> PathBuf {
@@ -94,17 +117,33 @@ impl DaemonHandle {
             progress: new_progress_handle(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
-            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            peer_locks: PeerLockMap::new(),
+            fs_commit_lock: Arc::new(std::sync::Mutex::new(())),
+            last_scan_ms: AtomicI64::new(0),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+            next_session_id: AtomicU64::new(1),
             relay_tx: RwLock::new(None),
             local_rev: AtomicU64::new(0),
             peer_synced_rev: RwLock::new(HashMap::new()),
             pending_paths: RwLock::new(HashMap::new()),
-            syncing_active: AtomicBool::new(false),
             last_sync_ok_ms: AtomicI64::new(0),
             pairing_until_ms: AtomicI64::new(0),
             discoverable_until_ms: AtomicI64::new(0),
             always_discoverable: AtomicBool::new(false),
         }))
+    }
+
+    fn begin_session_progress(&self) -> SessionProgressGuard {
+        let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
+        let handle = new_progress_handle();
+        if let Ok(mut map) = self.active_sessions.write() {
+            map.insert(id, handle.clone());
+        }
+        SessionProgressGuard {
+            id,
+            handle,
+            sessions: self.active_sessions.clone(),
+        }
     }
 
     pub fn reset_cancel(&self) {
@@ -120,6 +159,17 @@ impl DaemonHandle {
                 phase: "idle".into(),
                 ..Default::default()
             };
+        }
+        if let Ok(map) = self.active_sessions.read() {
+            for h in map.values() {
+                if let Ok(mut w) = h.write() {
+                    *w = TransferProgress {
+                        active: false,
+                        phase: "idle".into(),
+                        ..Default::default()
+                    };
+                }
+            }
         }
     }
 
@@ -356,10 +406,40 @@ impl DaemonHandle {
     }
 
     pub fn current_progress(&self) -> TransferProgress {
-        self.progress
-            .read()
-            .map(|p| p.clone())
-            .unwrap_or_default()
+        if let Ok(p) = self.progress.read() {
+            if p.active {
+                return p.clone();
+            }
+        }
+        if let Ok(map) = self.active_sessions.read() {
+            let mut best: Option<TransferProgress> = None;
+            for h in map.values() {
+                if let Ok(p) = h.read() {
+                    if !p.active {
+                        continue;
+                    }
+                    let replace = match &best {
+                        None => true,
+                        Some(cur) => {
+                            (p.bytes_total > 0 && cur.bytes_total == 0)
+                                || (p.bytes_total > cur.bytes_total)
+                                || (p.bytes_total == cur.bytes_total && p.bytes_done > cur.bytes_done)
+                        }
+                    };
+                    if replace {
+                        best = Some(p.clone());
+                    }
+                }
+            }
+            if let Some(p) = best {
+                return p;
+            }
+        }
+        TransferProgress {
+            active: false,
+            phase: "idle".into(),
+            ..Default::default()
+        }
     }
 
     pub fn add_folder(
@@ -389,7 +469,21 @@ impl DaemonHandle {
         self.rescan_all_folders_with_progress(false);
     }
 
+    pub async fn rescan_if_stale_async(self: &Arc<Self>, min_interval_ms: i64) {
+        let now = now_ms();
+        let last = self.last_scan_ms.load(Ordering::SeqCst);
+        if last > 0 && now.saturating_sub(last) < min_interval_ms {
+            return;
+        }
+        let d = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            d.rescan_all_folders();
+        })
+        .await;
+    }
+
     pub fn rescan_all_folders_with_progress(&self, report_progress: bool) {
+        let _guard = self.fs_commit_lock.lock().ok();
         let prog = if report_progress {
             Some(self.progress.clone())
         } else {
@@ -402,7 +496,13 @@ impl DaemonHandle {
         };
         if let Ok(folders) = self.db.list_folders() {
             for f in folders.into_iter().filter(|f| f.enabled) {
-                match scan_folder_with_progress(&self.db, &f, &self.identity.device_id, &prog, cancel) {
+                match scan_folder_with_progress(
+                    &self.db,
+                    &f,
+                    &self.identity.device_id,
+                    &prog,
+                    cancel,
+                ) {
                     Ok(stats) => {
                         if stats.added_or_updated > 0 || stats.deleted > 0 {
                             self.note_local_changes(&stats.changed_paths, stats.deleted > 0);
@@ -414,40 +514,35 @@ impl DaemonHandle {
                 }
             }
         }
+        self.last_scan_ms.store(now_ms(), Ordering::SeqCst);
     }
 
     async fn run_cancellable_outbound(&self, addr: &str, trust_now: bool) -> Result<SessionSummary> {
         self.reset_cancel();
-        let res = tokio::select! {
-            r = sync_with_peer_progress(
+        let session_prog = self.begin_session_progress();
+        let opts = SyncSessionOptions {
+            progress: Some(session_prog.handle()),
+            peer_locks: Some(self.peer_locks.clone()),
+            fs_commit_lock: Some(self.fs_commit_lock.clone()),
+        };
+        tokio::select! {
+            r = sync_with_peer_with_options(
                 addr,
                 &self.identity,
                 &self.device_name,
                 &self.db,
                 trust_now,
-                Some(self.progress.clone()),
+                opts,
             ) => r,
             _ = self.cancel_notify.notified() => {
-                if let Ok(mut w) = self.progress.write() {
-                    *w = TransferProgress {
-                        active: false,
-                        phase: "idle".into(),
-                        ..Default::default()
-                    };
-                }
                 Err(anyhow::anyhow!("Transfer cancelled"))
             }
-        };
-        res
+        }
     }
 
-    pub async fn sync_addr(&self, addr: &str, trust_now: bool) -> Result<SessionSummary> {
-        let _guard = self.sync_lock.lock().await;
-        self.rescan_all_folders();
-        self.syncing_active.store(true, Ordering::SeqCst);
-        let res = self.run_cancellable_outbound(addr, trust_now).await;
-        self.syncing_active.store(false, Ordering::SeqCst);
-        let summary = res?;
+    pub async fn sync_addr(self: &Arc<Self>, addr: &str, trust_now: bool) -> Result<SessionSummary> {
+        self.rescan_if_stale_async(1500).await;
+        let summary = self.run_cancellable_outbound(addr, trust_now).await?;
         if summary.trusted {
             self.note_peer_synced(&summary);
             if summary.files_pulled > 0 || summary.files_deleted > 0 {
@@ -457,7 +552,7 @@ impl DaemonHandle {
         Ok(summary)
     }
 
-    pub async fn approve_pending(&self, device_id: &str) -> Result<Option<TrustedPeer>> {
+    pub async fn approve_pending(self: &Arc<Self>, device_id: &str) -> Result<Option<TrustedPeer>> {
         let approved = self.db.approve_pending_pair(device_id)?;
         if let Some(ref tp) = approved {
             // Return to Stealth automatically after approving pairing (unless Server --discoverable)
@@ -474,13 +569,18 @@ impl DaemonHandle {
                 .map(|m| m.clone())
                 .unwrap_or_default();
             if let Some(addr) = self.resolve_peer_addr(tp, &discovered_map) {
-                let _ = self.sync_addr(&addr, false).await;
+                // Kick off immediate sync asynchronously so POST /api/peers/approve returns right away
+                let d = self.clone();
+                tokio::spawn(async move {
+                    let _ = d.sync_addr(&addr, false).await;
+                });
             }
         }
         Ok(approved)
     }
 
-    pub async fn sync_all_reachable(&self) -> usize {
+    pub async fn sync_all_reachable(self: &Arc<Self>) -> usize {
+        self.rescan_if_stale_async(1500).await;
         let trusted = self.db.list_trusted_peers().unwrap_or_default();
         let discovered_map = self
             .discovered
@@ -488,15 +588,24 @@ impl DaemonHandle {
             .map(|m| m.clone())
             .unwrap_or_default();
 
+        let mut join_set = tokio::task::JoinSet::new();
+        for peer in &trusted {
+            if self.peer_locks.is_busy(&peer.device_id) {
+                continue;
+            }
+            if let Some(addr) = self.resolve_peer_addr(peer, &discovered_map) {
+                let d = self.clone();
+                join_set.spawn(async move {
+                    let res = d.run_cancellable_outbound(&addr, false).await;
+                    (addr, res)
+                });
+            }
+        }
+
         let mut synced = 0usize;
         let mut pulled_any = false;
-        for peer in &trusted {
-            if let Some(addr) = self.resolve_peer_addr(peer, &discovered_map) {
-                let _guard = self.sync_lock.lock().await;
-                self.rescan_all_folders();
-                self.syncing_active.store(true, Ordering::SeqCst);
-                let res = self.run_cancellable_outbound(&addr, false).await;
-                self.syncing_active.store(false, Ordering::SeqCst);
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((addr, res)) = joined {
                 match res {
                     Ok(res) => {
                         if res.trusted {
@@ -509,7 +618,11 @@ impl DaemonHandle {
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
-                        if !msg.contains("timed out") && !msg.contains("Connection refused") && !msg.contains("No route to host") {
+                        if !msg.contains("timed out")
+                            && !msg.contains("Connection refused")
+                            && !msg.contains("No route to host")
+                            && !msg.contains("session already active")
+                        {
                             eprintln!("[valise] sync error ({addr}): {msg}");
                         }
                     }
@@ -544,32 +657,29 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
             };
             let d = accept_daemon.clone();
             tokio::spawn(async move {
-                let _guard = d.sync_lock.lock().await;
-                d.rescan_all_folders();
+                // Fully concurrent across peers: handshake + pairing run immediately without any
+                // global lock, and per-peer locks prevent blocking other devices during big transfers.
                 let pairing = d.is_pairing_open();
-                d.syncing_active.store(true, Ordering::SeqCst);
                 d.reset_cancel();
+                let session_prog = d.begin_session_progress();
+                let opts = SyncSessionOptions {
+                    progress: Some(session_prog.handle()),
+                    peer_locks: Some(d.peer_locks.clone()),
+                    fs_commit_lock: Some(d.fs_commit_lock.clone()),
+                };
                 let res = tokio::select! {
-                    r = handle_incoming_session_with_progress(
+                    r = handle_incoming_session_with_options(
                         stream,
                         &d.identity,
                         &d.device_name,
                         &d.db,
                         pairing,
-                        Some(d.progress.clone()),
+                        opts,
                     ) => r,
                     _ = d.cancel_notify.notified() => {
-                        if let Ok(mut w) = d.progress.write() {
-                            *w = TransferProgress {
-                                active: false,
-                                phase: "idle".into(),
-                                ..Default::default()
-                            };
-                        }
                         Err(anyhow::anyhow!("Transfer cancelled"))
                     }
                 };
-                d.syncing_active.store(false, Ordering::SeqCst);
                 match res {
                     Ok(summary) => {
                         if summary.trusted {
@@ -580,8 +690,11 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                         }
                     }
                     Err(e) => {
-                        eprintln!("[valise] incoming sync error: {e:#}");
-                        tracing::warn!("incoming sync session error: {e}");
+                        let msg = format!("{e:#}");
+                        if !msg.contains("session already active") {
+                            eprintln!("[valise] incoming sync error: {msg}");
+                            tracing::warn!("incoming sync session error: {msg}");
+                        }
                     }
                 }
             });
@@ -658,20 +771,25 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                 .read()
                 .map(|m| m.clone())
                 .unwrap_or_default();
+            if instant_push {
+                sync_daemon.rescan_if_stale_async(300).await;
+            }
             for peer in trusted {
+                if sync_daemon.peer_locks.is_busy(&peer.device_id) {
+                    continue;
+                }
                 if let Some(addr) = sync_daemon.resolve_peer_addr(&peer, &discovered_map) {
                     // Instant local edits/relays push immediately; periodic ticks use tie-breaker
                     if instant_push || sync_daemon.identity.device_id < peer.device_id {
-                        let _guard = sync_daemon.sync_lock.lock().await;
-                        sync_daemon.rescan_all_folders();
-                        sync_daemon.syncing_active.store(true, Ordering::SeqCst);
-                        let res = sync_daemon.run_cancellable_outbound(&addr, false).await;
-                        sync_daemon.syncing_active.store(false, Ordering::SeqCst);
-                        if let Ok(summary) = res {
-                            if summary.trusted {
-                                sync_daemon.note_peer_synced(&summary);
+                        let d = sync_daemon.clone();
+                        tokio::spawn(async move {
+                            d.rescan_if_stale_async(1500).await;
+                            if let Ok(summary) = d.run_cancellable_outbound(&addr, false).await {
+                                if summary.trusted {
+                                    d.note_peer_synced(&summary);
+                                }
                             }
-                        }
+                        });
                     }
                 }
             }
