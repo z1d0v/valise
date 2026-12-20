@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Shapes
 import Valise
 
 ApplicationWindow {
@@ -11,30 +10,49 @@ ApplicationWindow {
     height: 720
     minimumWidth: 460
     minimumHeight: 420
-    title: "Valise"
+    title: Daemon.currentPath.length > 0 ? (Daemon.currentPath.split("/").pop() + " — Valise") : "Valise"
     color: Theme.background
 
-    readonly property bool compactRail: root.width < 820
-    readonly property int pageMargin: compactRail ? 16 : 28
+    // Folio-style settle fade so Hyprland never flashes default geometry before tiling into place
+    property bool settled: false
+    property bool drawn: false
+    onFrameSwapped: if (!drawn) { drawn = true; settleTimer.start(); }
+    onWidthChanged: if (drawn) settled = true
+    onHeightChanged: if (drawn) settled = true
+    Timer { id: settleTimer; interval: 110; running: true; onTriggered: root.settled = true }
+
+    readonly property bool compactRail: root.width < 760
+    readonly property int pageMargin: compactRail ? 14 : 20
     readonly property color amberColor: Theme.isDark ? "#E59A38" : "#C87414"
+    readonly property int uiRadius: Math.min(8, Math.max(4, Theme.radius))
     readonly property bool anyModalOpen: showSettingsModal
+                                         || showHelpOverlay
                                          || showFolderPicker
-                                         || previewImageRel.length > 0
+                                         || quickLookIndex >= 0
                                          || pendingDeleteItems.length > 0
                                          || renamingRelPath.length > 0
                                          || movingItems.length > 0
                                          || confirmEmptyTrash
     readonly property bool typingInField: activeFocusItem instanceof TextInput
 
-    // 0 = Files, 1 = Pairing, 2 = Trash (Settings lives in the sleek modal drawer!)
+    // 0 = Vault, 1 = Pairing, 2 = Trash (Settings lives in the modal sheet)
     property int currentTab: 0
     property bool showSettingsModal: false
+    property bool showHelpOverlay: false
     property bool showManualIp: false
     property bool showNewFolderBar: false
     property string sortField: "name" // "name" | "modified" | "size"
     property bool sortAsc: true
 
-    // Multi-select & keyboard focus state (Files view)
+    // InputMode separation: pointer hover hides during keyboard nav, focus ring shows during keyboard nav
+    property bool keyboardMode: false
+
+    // Folio-style in-place PathBar search & instant type-to-filter
+    property bool searchActive: false
+    property bool filterMode: false // true = narrow current folder live; false = recursive search via daemon
+    property string localFilter: ""
+
+    // Multi-select & keyboard focus state (Vault view)
     property var selectedPaths: []
     property int focusedIndex: -1
     property int selectionAnchorIndex: -1
@@ -55,9 +73,22 @@ ApplicationWindow {
         }
         return sum;
     }
+    readonly property double visibleTotalBytes: {
+        const list = root.sortedFileEntries || [];
+        let sum = 0;
+        for (let i = 0; i < list.length; i++) sum += Number(list[i].size || 0);
+        return sum;
+    }
+    readonly property string currentFolderDisplayName: {
+        if (!Daemon.currentPath || Daemon.currentPath.length === 0) return "Vault";
+        const parts = Daemon.currentPath.split("/");
+        return parts[parts.length - 1] || "Vault";
+    }
 
-    property string previewImageRel: ""
-    property string previewImageName: ""
+    // Quick Look state (Spacebar preview across non-dir files in current listing)
+    property var quickLookFiles: []
+    property int quickLookIndex: -1
+
     property var pendingDeleteItems: []
     property string renamingRelPath: ""
     property string renamingOriginalName: ""
@@ -118,7 +149,13 @@ ApplicationWindow {
     }
 
     readonly property var sortedFileEntries: {
-        const list = Daemon.fileEntries ? Daemon.fileEntries.slice() : [];
+        const raw = Daemon.fileEntries ? Daemon.fileEntries.slice() : [];
+        const q = (root.filterMode ? root.localFilter : "").trim().toLowerCase();
+        const list = q.length > 0
+                     ? raw.filter(function(item) {
+                           return String(item.name || "").toLowerCase().indexOf(q) >= 0;
+                       })
+                     : raw;
         const field = root.sortField;
         const dir = root.sortAsc ? 1 : -1;
         list.sort(function(a, b) {
@@ -146,8 +183,105 @@ ApplicationWindow {
         }
     }
 
+    function cycleSortOrder() {
+        const order = ["name", "modified", "size"];
+        const idx = order.indexOf(root.sortField);
+        const next = order[(idx + 1) % order.length];
+        root.sortField = next;
+        root.sortAsc = (next === "name");
+        const labels = {
+            "name": "Sorted by name",
+            "modified": "Newest first",
+            "size": "Biggest first"
+        };
+        sortSaidBanner.say(labels[next] || "Sorted");
+    }
+
     function isImageExt(ext) {
         return ["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp"].indexOf((ext || "").toLowerCase()) >= 0;
+    }
+
+    function glyphForEntry(isDir, ext) {
+        if (isDir) return "folder";
+        const e = String(ext || "").toLowerCase();
+        if (["png", "jpg", "jpeg", "webp", "gif", "svg", "heic", "bmp"].indexOf(e) >= 0) return "pictures";
+        if (["mp4", "mkv", "mov", "webm", "avi"].indexOf(e) >= 0) return "videos";
+        if (["mp3", "flac", "wav", "ogg", "m4a", "opus"].indexOf(e) >= 0) return "music";
+        if (e === "pdf") return "pdf";
+        if (["txt", "md", "markdown", "doc", "docx", "odt", "rtf"].indexOf(e) >= 0) return "documents";
+        if (["rs", "kt", "kts", "cpp", "c", "h", "hpp", "py", "js", "ts", "tsx", "jsx", "qml", "go", "sh", "json", "toml", "yaml", "yml", "xml", "html", "css", "sql"].indexOf(e) >= 0) return "code";
+        if (["zip", "tar", "gz", "7z", "zst", "rar", "xz"].indexOf(e) >= 0) return "archive";
+        return "file";
+    }
+
+    function entryLocationSubpath(entry) {
+        if (!entry || !entry.rel_path) return "";
+        const rel = String(entry.rel_path);
+        const slash = rel.lastIndexOf("/");
+        if (slash <= 0) return "";
+        const parentRel = rel.slice(0, slash);
+        if (Daemon.currentPath.length > 0 && parentRel === Daemon.currentPath) return "";
+        if (Daemon.currentPath.length > 0 && parentRel.indexOf(Daemon.currentPath + "/") === 0) {
+            return parentRel.slice(Daemon.currentPath.length + 1).replace(/\//g, " / ");
+        }
+        return parentRel.replace(/\//g, " / ");
+    }
+
+    // Folio-style PathBar search / live type-to-filter helpers
+    function openRecursiveSearch() {
+        searchDebounce.stop();
+        const carried = root.filterMode ? root.localFilter.trim() : Daemon.searchQuery;
+        root.filterMode = false;
+        root.localFilter = "";
+        root.searchActive = true;
+        pathSearchField.text = carried;
+        if (carried.length > 0) {
+            Daemon.setSearchQuery(carried);
+        }
+        pathSearchField.forceActiveFocus();
+        pathSearchField.cursorPosition = pathSearchField.text.length;
+    }
+
+    function startTypeFilter(ch) {
+        if (!ch || ch.length === 0) return;
+        if (!root.searchActive) {
+            root.filterMode = true;
+            root.searchActive = true;
+            root.localFilter = ch;
+            pathSearchField.text = ch;
+        } else if (root.filterMode) {
+            root.localFilter = root.localFilter + ch;
+            pathSearchField.text = root.localFilter;
+        } else {
+            pathSearchField.text = pathSearchField.text + ch;
+            searchDebounce.restart();
+        }
+        pathSearchField.forceActiveFocus();
+        pathSearchField.cursorPosition = pathSearchField.text.length;
+    }
+
+    function closeSearch(returnFocusToList) {
+        searchDebounce.stop();
+        root.searchActive = false;
+        root.filterMode = false;
+        root.localFilter = "";
+        pathSearchField.text = "";
+        if (Daemon.searchQuery.length > 0) {
+            Daemon.setSearchQuery("");
+        }
+        if (returnFocusToList) {
+            vaultKeyScope.forceActiveFocus();
+        }
+    }
+
+    Timer {
+        id: searchDebounce
+        interval: 150
+        onTriggered: {
+            if (!root.filterMode) {
+                Daemon.setSearchQuery(pathSearchField.text.trim());
+            }
+        }
     }
 
     function isTrusted(devId) {
@@ -174,24 +308,6 @@ ApplicationWindow {
         return out;
     }
 
-    function fileIconGlyph(isDir, ext) {
-        if (isDir) return "▣";
-        if (["png", "jpg", "jpeg", "webp", "gif", "svg", "heic"].indexOf(ext) >= 0) return "◫";
-        if (["mp4", "mkv", "mov", "webm"].indexOf(ext) >= 0) return "▶";
-        if (["mp3", "flac", "wav", "ogg", "m4a"].indexOf(ext) >= 0) return "♪";
-        if (["pdf"].indexOf(ext) >= 0) return "▤";
-        if (["zip", "tar", "gz", "7z", "zst"].indexOf(ext) >= 0) return "◰";
-        return "▫";
-    }
-
-    function fileIconColor(isDir, ext) {
-        if (isDir) return Theme.accent;
-        if (["png", "jpg", "jpeg", "webp", "gif", "svg"].indexOf(ext) >= 0) return Theme.success;
-        if (["pdf"].indexOf(ext) >= 0) return Theme.danger;
-        if (["mp4", "mkv", "mov", "webm", "mp3", "flac"].indexOf(ext) >= 0) return Theme.warning;
-        return Theme.muted;
-    }
-
     function totalVaultFiles() {
         let n = 0;
         for (let i = 0; i < Daemon.folders.length; i++) n += (Daemon.folders[i].file_count || 0);
@@ -204,13 +320,15 @@ ApplicationWindow {
         return b;
     }
 
-    function formatEntrySize(entry) {
+    // Folio-style count for folders ("7 items" / "Empty"), crisp byte size for files
+    function formatRowMetaSize(entry) {
         if (!entry) return "—";
-        const sz = Number(entry.size || 0);
         if (entry.is_dir) {
-            if (sz > 0) return Daemon.formatBytes(sz);
-            return Number(entry.item_count || 0) === 0 ? "Empty" : "0 B";
+            const cnt = Number(entry.item_count || 0);
+            if (cnt === 0) return "Empty";
+            return cnt + (cnt === 1 ? " item" : " items");
         }
+        const sz = Number(entry.size || 0);
         return sz > 0 ? Daemon.formatBytes(sz) : "0 B";
     }
 
@@ -346,13 +464,34 @@ ApplicationWindow {
     function openItemDefault(item) {
         if (!item) return;
         if (item.is_dir) {
+            root.closeSearch(false);
             Daemon.browsePath(item.rel_path);
-        } else if (root.isImageExt(item.ext)) {
-            root.previewImageRel = item.rel_path;
-            root.previewImageName = item.name;
         } else {
             Daemon.openDriveItem(item.rel_path);
         }
+    }
+
+    function openQuickLook(item) {
+        if (!item || item.is_dir) return;
+        const list = root.sortedFileEntries || [];
+        let files = [];
+        let targetIdx = -1;
+        for (let i = 0; i < list.length; i++) {
+            if (!list[i].is_dir) {
+                if (list[i].rel_path === item.rel_path) targetIdx = files.length;
+                files.push(list[i]);
+            }
+        }
+        if (targetIdx >= 0) {
+            root.quickLookFiles = files;
+            root.quickLookIndex = targetIdx;
+        }
+    }
+
+    function copySelectedPath() {
+        const item = root.focusedOrSelectedSingleItem();
+        const abs = Daemon.driveItemAbsPath(item ? item.rel_path : Daemon.currentPath);
+        if (abs && abs.length > 0) Daemon.copyText(abs);
     }
 
     function startRename(item) {
@@ -395,12 +534,23 @@ ApplicationWindow {
         root.pendingDeleteItems = items;
     }
 
-    // Keep selection coherent when navigating folders, searching, or deleting items
+    // Keep selection & search coherent when navigating folders or deleting items
     Connections {
         target: Daemon
         function onFilesChanged() {
-            if (Daemon.currentPath !== root.lastSelectionDir || Daemon.searchQuery !== root.lastSelectionQuery) {
+            if (Daemon.currentPath !== root.lastSelectionDir) {
                 root.lastSelectionDir = Daemon.currentPath;
+                root.lastSelectionQuery = Daemon.searchQuery;
+                root.clearSelection(true);
+                if (root.filterMode || root.localFilter.length > 0) {
+                    root.filterMode = false;
+                    root.localFilter = "";
+                    root.searchActive = Daemon.searchQuery.length > 0;
+                    if (!root.searchActive) pathSearchField.text = "";
+                }
+                return;
+            }
+            if (Daemon.searchQuery !== root.lastSelectionQuery) {
                 root.lastSelectionQuery = Daemon.searchQuery;
                 root.clearSelection(true);
                 return;
@@ -423,22 +573,14 @@ ApplicationWindow {
         }
     }
 
-    // Keyboard-first shortcuts (cleanly disabled while typing or in modals)
+    // Keyboard-first shortcuts (Folio-grade: cleanly disabled while typing or in modals)
     Shortcut {
         sequences: ["/", "Ctrl+F"]
-        enabled: root.currentTab === 0 && !root.anyModalOpen && (!root.typingInField || (activeFocusItem !== searchFieldWide && activeFocusItem !== searchFieldCompact))
-        onActivated: {
-            if (mainStack.stackToolbar) {
-                searchFieldCompact.forceActiveFocus();
-                searchFieldCompact.selectAll();
-            } else {
-                searchFieldWide.forceActiveFocus();
-                searchFieldWide.selectAll();
-            }
-        }
+        enabled: root.currentTab === 0 && !root.anyModalOpen && (!root.typingInField || activeFocusItem !== pathSearchField)
+        onActivated: root.openRecursiveSearch()
     }
     Shortcut {
-        sequence: "Ctrl+N"
+        sequences: ["Ctrl+Shift+N", "Ctrl+N"]
         enabled: root.currentTab === 0 && !root.anyModalOpen
         onActivated: {
             root.showNewFolderBar = true;
@@ -452,15 +594,36 @@ ApplicationWindow {
         onActivated: root.selectAllEntries()
     }
     Shortcut {
+        sequence: "Ctrl+S"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField
+        onActivated: root.cycleSortOrder()
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+C"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField
+        onActivated: root.copySelectedPath()
+    }
+    Shortcut {
+        sequence: "F5"
+        enabled: !root.anyModalOpen
+        onActivated: {
+            Daemon.refreshFiles();
+            if (Daemon.trustedPeers.length > 0) Daemon.syncNow();
+        }
+    }
+    Shortcut {
         sequence: "Escape"
         enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField
         onActivated: {
-            if (root.showNewFolderBar) {
+            if (fileContextMenu.opened) {
+                fileContextMenu.close();
+            } else if (root.showNewFolderBar) {
                 root.showNewFolderBar = false;
+                vaultKeyScope.forceActiveFocus();
             } else if (root.selectedPaths.length > 0) {
                 root.clearSelection(false);
-            } else if (Daemon.searchQuery.length > 0) {
-                Daemon.setSearchQuery("");
+            } else if (root.searchActive || Daemon.searchQuery.length > 0 || root.localFilter.length > 0) {
+                root.closeSearch(true);
             }
         }
     }
@@ -471,38 +634,63 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Alt+Left"
-        enabled: root.currentTab === 0 && !root.anyModalOpen && Daemon.currentPath.length > 0
-        onActivated: Daemon.navigateUp()
+        enabled: root.currentTab === 0 && !root.anyModalOpen && Daemon.canGoBack
+        onActivated: Daemon.goBack()
+    }
+    Shortcut {
+        sequence: "Alt+Right"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && Daemon.canGoForward
+        onActivated: Daemon.goForward()
     }
     Shortcut {
         sequence: "Down"
-        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
-        onActivated: root.moveFocusBy(1, false)
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && !fileContextMenu.opened && root.sortedFileEntries.length > 0
+        onActivated: { root.keyboardMode = true; root.moveFocusBy(1, false); }
     }
     Shortcut {
         sequence: "Up"
-        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
-        onActivated: root.moveFocusBy(-1, false)
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && !fileContextMenu.opened && root.sortedFileEntries.length > 0
+        onActivated: { root.keyboardMode = true; root.moveFocusBy(-1, false); }
     }
     Shortcut {
         sequence: "Shift+Down"
-        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
-        onActivated: root.moveFocusBy(1, true)
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && !fileContextMenu.opened && root.sortedFileEntries.length > 0
+        onActivated: { root.keyboardMode = true; root.moveFocusBy(1, true); }
     }
     Shortcut {
         sequence: "Shift+Up"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && !fileContextMenu.opened && root.sortedFileEntries.length > 0
+        onActivated: { root.keyboardMode = true; root.moveFocusBy(-1, true); }
+    }
+    Shortcut {
+        sequence: "Ctrl+Down"
         enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
-        onActivated: root.moveFocusBy(-1, true)
+        onActivated: {
+            root.keyboardMode = true;
+            const list = root.sortedFileEntries;
+            root.focusedIndex = Math.min(list.length - 1, Math.max(0, root.focusedIndex + 1));
+            root.ensureIndexVisible(root.focusedIndex);
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Up"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        onActivated: {
+            root.keyboardMode = true;
+            root.focusedIndex = Math.max(0, root.focusedIndex - 1);
+            root.ensureIndexVisible(root.focusedIndex);
+        }
     }
     Shortcut {
         sequence: "Left"
-        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && Daemon.currentPath.length > 0
-        onActivated: Daemon.navigateUp()
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && !fileContextMenu.opened && Daemon.currentPath.length > 0
+        onActivated: { root.keyboardMode = true; Daemon.navigateUp(); }
     }
     Shortcut {
         sequence: "Right"
-        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && !fileContextMenu.opened && root.sortedFileEntries.length > 0
         onActivated: {
+            root.keyboardMode = true;
             const item = root.focusedOrSelectedSingleItem();
             if (item && item.is_dir) Daemon.browsePath(item.rel_path);
         }
@@ -510,34 +698,57 @@ ApplicationWindow {
     Shortcut {
         sequence: "Home"
         enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
-        onActivated: root.moveFocusTo(0, false)
+        onActivated: { root.keyboardMode = true; root.moveFocusTo(0, false); }
     }
     Shortcut {
         sequence: "Shift+Home"
         enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
-        onActivated: root.moveFocusTo(0, true)
+        onActivated: { root.keyboardMode = true; root.moveFocusTo(0, true); }
     }
     Shortcut {
         sequence: "End"
         enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
-        onActivated: root.moveFocusTo(root.sortedFileEntries.length - 1, false)
+        onActivated: { root.keyboardMode = true; root.moveFocusTo(root.sortedFileEntries.length - 1, false); }
     }
     Shortcut {
         sequence: "Shift+End"
         enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
-        onActivated: root.moveFocusTo(root.sortedFileEntries.length - 1, true)
+        onActivated: { root.keyboardMode = true; root.moveFocusTo(root.sortedFileEntries.length - 1, true); }
     }
+    // Space = Quick Look preview on file (Ctrl+Space = toggle selection on any item, matching Folio!)
     Shortcut {
         sequence: "Space"
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && !fileContextMenu.opened && root.sortedFileEntries.length > 0
+        onActivated: {
+            const item = root.focusedOrSelectedSingleItem();
+            if (item && !item.is_dir) {
+                root.openQuickLook(item);
+            } else if (item && item.is_dir) {
+                const idx = root.focusedIndex >= 0 ? root.focusedIndex : 0;
+                root.toggleIndexSelection(idx);
+            }
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Space"
         enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
         onActivated: {
+            root.keyboardMode = true;
             const idx = root.focusedIndex >= 0 ? root.focusedIndex : 0;
             root.toggleIndexSelection(idx);
         }
     }
     Shortcut {
+        sequences: ["Alt+Return", "Alt+Enter", "Menu"]
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField
+        onActivated: {
+            const item = root.focusedOrSelectedSingleItem();
+            fileContextMenu.openNearSelection(item);
+        }
+    }
+    Shortcut {
         sequences: ["Return", "Enter"]
-        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && root.sortedFileEntries.length > 0
+        enabled: root.currentTab === 0 && !root.anyModalOpen && !root.typingInField && !fileContextMenu.opened && root.sortedFileEntries.length > 0
         onActivated: {
             const item = root.focusedOrSelectedSingleItem();
             if (item) root.openItemDefault(item);
@@ -561,9 +772,14 @@ ApplicationWindow {
         }
     }
     Shortcut {
+        sequence: "?"
+        enabled: !root.typingInField && (!root.anyModalOpen || root.showHelpOverlay)
+        onActivated: root.showHelpOverlay = !root.showHelpOverlay
+    }
+    Shortcut {
         sequence: "Ctrl+1"
         enabled: !root.anyModalOpen
-        onActivated: { root.currentTab = 0; Daemon.refreshFiles(); }
+        onActivated: { root.currentTab = 0; Daemon.refreshFiles(); vaultKeyScope.forceActiveFocus(); }
     }
     Shortcut {
         sequence: "Ctrl+2"
@@ -580,78 +796,44 @@ ApplicationWindow {
         onActivated: root.showSettingsModal = !root.showSettingsModal
     }
 
-    // Crisp monochrome 24x24 vector line icons (never hijacked by system color emoji fonts!)
-    component LineGlyph: Item {
-        id: lineGlyph
-        property string name: "trash"
-        property int iconSize: 16
-        property color glyphColor: Theme.muted
-        property real strokeWidth: 1.75
-        implicitWidth: iconSize
-        implicitHeight: iconSize
+    component IconToolBtn: Rectangle {
+        id: itBtn
+        property string glyphName: "search"
+        property string tipText: ""
+        property bool active: false
+        property bool btnEnabled: true
+        signal clicked()
 
-        readonly property string svgPath: {
-            if (name === "trash") {
-                return "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5";
-            }
-            if (name === "settings") {
-                return "M12 8.75a3.25 3.25 0 1 0 0 6.5a3.25 3.25 0 1 0 0-6.5"
-                     + "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33a1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
-            }
-            return "";
-        }
+        implicitWidth: 28
+        implicitHeight: 28
+        Layout.preferredWidth: 28
+        Layout.preferredHeight: 28
+        radius: Math.min(6, Math.max(4, Theme.radius))
+        color: itBtn.active
+               ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
+               : (itBtnMa.containsMouse && itBtn.btnEnabled
+                  ? Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.08)
+                  : "transparent")
+        opacity: itBtn.btnEnabled ? 1.0 : 0.32
 
-        Shape {
-            anchors.fill: parent
-            preferredRendererType: Shape.CurveRenderer
-            ShapePath {
-                strokeColor: lineGlyph.glyphColor
-                fillColor: "transparent"
-                strokeWidth: lineGlyph.strokeWidth
-                capStyle: ShapePath.RoundCap
-                joinStyle: ShapePath.RoundJoin
-                scale: Qt.size(lineGlyph.iconSize / 24.0, lineGlyph.iconSize / 24.0)
-                PathSvg { path: lineGlyph.svgPath }
-            }
-        }
-    }
-
-    component TrashGlyph: LineGlyph {
-        name: "trash"
-    }
-
-    component SelectionCheck: Rectangle {
-        property bool checked: false
-        property bool partial: false
-        readonly property alias hovered: checkHover.containsMouse
-        signal toggled()
-
-        implicitWidth: 18
-        implicitHeight: 18
-        radius: 5
-        color: (checked || partial) ? Theme.accent : "transparent"
-        border.width: (checked || partial) ? 0 : 1.5
-        border.color: checkHover.containsMouse ? Theme.accent : Theme.muted
-
-        Text {
-            visible: parent.checked || parent.partial
+        Glyph {
             anchors.centerIn: parent
-            text: parent.checked ? "✓" : "−"
-            color: Theme.onAccent
-            font.pixelSize: 11
-            font.weight: Font.Bold
+            name: itBtn.glyphName
+            size: 15
+            color: itBtn.active || (itBtnMa.containsMouse && itBtn.btnEnabled) ? Theme.accent : Theme.muted
         }
+
         MouseArea {
-            id: checkHover
+            id: itBtnMa
             anchors.fill: parent
-            anchors.margins: -6
             hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: function(mouse) {
-                mouse.accepted = true;
-                parent.toggled();
-            }
+            enabled: itBtn.btnEnabled
+            cursorShape: itBtn.btnEnabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: itBtn.clicked()
         }
+        ToolTip.visible: itBtn.tipText.length > 0 && itBtnMa.containsMouse
+        ToolTip.delay: 300
+        ToolTip.text: itBtn.tipText
     }
 
     component ActionBtn: Button {
@@ -711,14 +893,31 @@ ApplicationWindow {
         border.color: Theme.border
     }
 
+    Item {
+        anchors.fill: parent
+        enabled: root.settled
+        opacity: root.settled ? 1.0 : 0.0
+        Behavior on opacity { NumberAnimation { duration: 90 } }
+
+        // Mouse back/forward thumb buttons navigate Vault history like Folio
+        MouseArea {
+            anchors.fill: parent
+            enabled: root.currentTab === 0 && !root.anyModalOpen
+            acceptedButtons: Qt.BackButton | Qt.ForwardButton
+            onPressed: function(mouse) {
+                if (mouse.button === Qt.BackButton) Daemon.goBack();
+                else if (mouse.button === Qt.ForwardButton) Daemon.goForward();
+            }
+        }
+
     RowLayout {
         anchors.fill: parent
         spacing: 0
 
-        // === ADAPTIVE SIDEBAR (Files · Pairing · Trash + Settings & Ambient Vault Footer) ===
+        // === ADAPTIVE FOLIO-STYLE SIDEBAR (Vault · Pairing · Trash + Settings & Sync Footer) ===
         Rectangle {
-            Layout.preferredWidth: root.compactRail ? 64 : 212
-            Layout.minimumWidth: root.compactRail ? 64 : 212
+            Layout.preferredWidth: root.compactRail ? 56 : 188
+            Layout.minimumWidth: root.compactRail ? 56 : 188
             Layout.fillHeight: true
             color: Theme.surface
 
@@ -726,92 +925,100 @@ ApplicationWindow {
                 anchors.right: parent.right
                 width: 1
                 height: parent.height
-                color: Theme.border
+                color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.10)
             }
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: root.compactRail ? 10 : 16
-                spacing: 4
+                anchors.leftMargin: root.compactRail ? 8 : 12
+                anchors.rightMargin: root.compactRail ? 8 : 12
+                anchors.topMargin: 12
+                anchors.bottomMargin: 12
+                spacing: 2
 
-                // Brand: Vault Monogram Logo #2 + wide-tracked VALISE wordmark
+                // Brand: Vault Monogram Logo + tracked VALISE wordmark
                 RowLayout {
-                    spacing: 10
+                    spacing: 9
                     Layout.alignment: root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft
-                    Layout.leftMargin: root.compactRail ? 0 : 6
-                    Layout.topMargin: 4
-                    Layout.bottomMargin: 18
+                    Layout.leftMargin: root.compactRail ? 0 : 8
+                    Layout.topMargin: 2
+                    Layout.bottomMargin: 14
                     Image {
                         source: "qrc:/qt/qml/Valise/qml/valise-logo.svg"
-                        sourceSize.width: 30
-                        sourceSize.height: 30
-                        width: 30
-                        height: 30
+                        sourceSize.width: 26
+                        sourceSize.height: 26
+                        width: 26
+                        height: 26
                         smooth: true
                     }
                     Text {
                         visible: !root.compactRail
                         text: "V A L I S E"
                         color: Theme.accent
-                        font.pixelSize: 13
+                        font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
                 }
 
-                // Pure Workspace Navigation: Files · Pairing · Trash
+                Text {
+                    visible: !root.compactRail
+                    text: "WORKSPACE"
+                    color: Theme.muted
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 1.3
+                    Layout.leftMargin: 10
+                    Layout.bottomMargin: 4
+                    opacity: 0.72
+                }
+
+                // Pure Workspace Navigation: Vault · Pairing · Trash
                 Repeater {
                     model: [
-                        { label: "Files", icon: "▣", trash: false },
-                        { label: "Pairing", icon: "◎", trash: false },
-                        { label: "Trash", icon: "", trash: true }
+                        { label: "Vault", glyph: "vault" },
+                        { label: "Pairing", glyph: "pairing" },
+                        { label: "Trash", glyph: "trash" }
                     ]
                     delegate: Rectangle {
                         required property int index
                         required property var modelData
                         Layout.fillWidth: true
-                        height: 40
-                        radius: 9
+                        height: 34
+                        radius: Math.min(7, Math.max(4, Theme.radius))
                         color: root.currentTab === index
                                ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
-                               : (navHover.containsMouse ? Theme.surfaceAlt : "transparent")
+                               : (navHover.containsMouse ? Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.055) : "transparent")
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: root.compactRail ? 0 : 12
-                            anchors.rightMargin: root.compactRail ? 0 : 12
-                            spacing: 10
+                            anchors.leftMargin: root.compactRail ? 0 : 10
+                            anchors.rightMargin: root.compactRail ? 0 : 10
+                            spacing: 9
                             Item {
                                 Layout.alignment: Qt.AlignVCenter | (root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft)
                                 Layout.fillWidth: root.compactRail
-                                Layout.preferredWidth: root.compactRail ? 20 : 18
-                                Layout.preferredHeight: 18
-                                Text {
-                                    visible: !modelData.trash
+                                Layout.preferredWidth: 16
+                                Layout.preferredHeight: 16
+                                Glyph {
                                     anchors.centerIn: parent
-                                    text: modelData.icon
+                                    name: modelData.glyph
+                                    size: 15
                                     color: root.currentTab === index ? Theme.accent : Theme.muted
-                                    font.pixelSize: root.compactRail ? 16 : 14
-                                }
-                                TrashGlyph {
-                                    visible: !!modelData.trash
-                                    anchors.centerIn: parent
-                                    iconSize: root.compactRail ? 16 : 15
-                                    glyphColor: root.currentTab === index ? Theme.accent : Theme.muted
                                 }
                             }
                             Text {
                                 visible: !root.compactRail
                                 text: modelData.label
                                 color: root.currentTab === index ? Theme.foreground : Theme.muted
-                                font.pixelSize: 14
+                                font.pixelSize: 13
                                 font.weight: root.currentTab === index ? Font.DemiBold : Font.Normal
                                 Layout.fillWidth: true
                             }
                             // Pairing request badge dot
                             Rectangle {
                                 visible: !root.compactRail && index === 1 && Daemon.pendingPairs.length > 0
-                                width: 8
-                                height: 8
+                                Layout.preferredWidth: 7
+                                Layout.preferredHeight: 7
                                 radius: 4
                                 color: Theme.accent
                             }
@@ -832,10 +1039,10 @@ ApplicationWindow {
                                          || (index === 2 && Daemon.trash.length > 0))
                             anchors.top: parent.top
                             anchors.right: parent.right
-                            anchors.margins: 7
-                            width: 7
-                            height: 7
-                            radius: 4
+                            anchors.margins: 6
+                            width: 6
+                            height: 6
+                            radius: 3
                             color: index === 1 ? Theme.accent : Theme.muted
                         }
 
@@ -846,7 +1053,10 @@ ApplicationWindow {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 root.currentTab = index;
-                                if (index === 0) Daemon.refreshFiles();
+                                if (index === 0) {
+                                    Daemon.refreshFiles();
+                                    vaultKeyScope.forceActiveFocus();
+                                }
                             }
                         }
                         ToolTip.visible: root.compactRail && navHover.containsMouse
@@ -856,29 +1066,29 @@ ApplicationWindow {
 
                 Item { Layout.fillHeight: true }
 
-                // Settings button anchored cleanly above ambient status footer
+                // Settings button anchored cleanly above ambient status footer (pure monochrome vector gear)
                 Rectangle {
                     Layout.fillWidth: true
-                    height: 38
-                    radius: 9
+                    height: 34
+                    radius: Math.min(7, Math.max(4, Theme.radius))
                     color: root.showSettingsModal
                            ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
-                           : (settingsNavHover.containsMouse ? Theme.surfaceAlt : "transparent")
+                           : (settingsNavHover.containsMouse ? Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.055) : "transparent")
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: root.compactRail ? 0 : 12
-                        anchors.rightMargin: root.compactRail ? 0 : 12
-                        spacing: 10
+                        anchors.leftMargin: root.compactRail ? 0 : 10
+                        anchors.rightMargin: root.compactRail ? 0 : 10
+                        spacing: 9
                         Item {
                             Layout.alignment: Qt.AlignVCenter | (root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft)
                             Layout.fillWidth: root.compactRail
-                            Layout.preferredWidth: root.compactRail ? 20 : 18
-                            Layout.preferredHeight: 18
-                            LineGlyph {
+                            Layout.preferredWidth: 16
+                            Layout.preferredHeight: 16
+                            Glyph {
                                 anchors.centerIn: parent
                                 name: "settings"
-                                iconSize: root.compactRail ? 16 : 15
-                                glyphColor: (root.showSettingsModal || settingsNavHover.containsMouse) ? Theme.accent : Theme.muted
+                                size: 15
+                                color: (root.showSettingsModal || settingsNavHover.containsMouse) ? Theme.accent : Theme.muted
                             }
                         }
                         Text {
@@ -906,10 +1116,10 @@ ApplicationWindow {
                     Layout.topMargin: 6
                     Layout.bottomMargin: 8
                     height: 1
-                    color: Theme.border
+                    color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.10)
                 }
 
-                // Ambient Proton-Drive-style Sync Status & Vault Footer
+                // Ambient Sync Status & Vault Footer
                 ColumnLayout {
                     id: sidebarFooter
                     readonly property string healthState: Daemon.syncHealth.state || (Daemon.trustedPeers.length === 0 ? "unpaired" : "idle")
@@ -921,16 +1131,16 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.leftMargin: root.compactRail ? 0 : 6
                     Layout.rightMargin: root.compactRail ? 0 : 6
-                    Layout.bottomMargin: 4
-                    spacing: 6
+                    Layout.bottomMargin: 2
+                    spacing: 5
 
                     RowLayout {
                         Layout.alignment: root.compactRail ? Qt.AlignHCenter : Qt.AlignLeft
                         spacing: 7
                         Rectangle {
                             id: footerDot
-                            width: 8
-                            height: 8
+                            Layout.preferredWidth: 7
+                            Layout.preferredHeight: 7
                             radius: 4
                             color: !Daemon.connected
                                    ? Theme.danger
@@ -979,25 +1189,25 @@ ApplicationWindow {
                         text: root.totalVaultFiles() + " files · " + Daemon.formatBytes(root.totalVaultBytes())
                         color: Theme.muted
                         font.pixelSize: 11
-                        opacity: 0.85
+                        opacity: 0.80
                         elide: Text.ElideRight
                         Layout.fillWidth: true
                     }
 
-                    // Explicit, intentional shortcut to open ~/Valise in Folio
+                    // Quiet shortcut to open ~/Valise in system file manager
                     Rectangle {
                         visible: !root.compactRail
                         Layout.fillWidth: true
                         Layout.topMargin: 2
-                        height: 28
-                        radius: 7
+                        height: 26
+                        radius: Math.min(6, Math.max(4, Theme.radius))
                         color: openVaultHover.containsMouse ? Theme.surfaceAlt : Theme.background
                         border.width: 1
-                        border.color: Theme.border
+                        border.color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.10)
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 9
-                            anchors.rightMargin: 9
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 8
                             spacing: 6
                             Text {
                                 text: "~/Valise"
@@ -1007,10 +1217,10 @@ ApplicationWindow {
                                 elide: Text.ElideMiddle
                                 Layout.fillWidth: true
                             }
-                            Text {
-                                text: "↗"
+                            Glyph {
+                                name: "open"
+                                size: 12
                                 color: openVaultHover.containsMouse ? Theme.accent : Theme.muted
-                                font.pixelSize: 11
                             }
                         }
                         MouseArea {
@@ -1030,8 +1240,8 @@ ApplicationWindow {
         // === MAIN VIEWPORT ===
         StackLayout {
             id: mainStack
-            readonly property bool stackToolbar: width < 720
-            readonly property bool hideModifiedCol: width < 580
+            readonly property bool compactTopBar: width < 660
+            readonly property bool hideModifiedCol: width < 540
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             Layout.fillHeight: true
@@ -1039,175 +1249,201 @@ ApplicationWindow {
             currentIndex: root.currentTab
 
             // =================================================================
-            // TAB 0: FILES (SORTABLE LIST + VISUAL GRID + INLINE CONFLICTS)
+            // TAB 0: VAULT (FOLIO-GRADE PATH BAR + COMPACT LIST + QUICK LOOK)
             // =================================================================
-            ColumnLayout {
-                spacing: 0
+            FocusScope {
+                id: vaultKeyScope
+                focus: root.currentTab === 0 && !root.anyModalOpen
 
-                // Responsive Toolbar with 2px Gold Sync Line
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: filesToolbarCol.implicitHeight + 24
-                    implicitHeight: filesToolbarCol.implicitHeight + 24
-                    color: Theme.background
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: Theme.border
+                // Folio-style instant type-to-filter: typing any letter/digit narrows the current folder live
+                Keys.onPressed: function(ev) {
+                    if (root.anyModalOpen || root.typingInField || fileContextMenu.opened) return;
+                    if (ev.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return;
+                    const t = ev.text;
+                    if (!t || t.length !== 1) return;
+                    if (t === " " || t === "/" || t === "?") return;
+                    const code = t.charCodeAt(0);
+                    if (code >= 33 && code !== 127) {
+                        root.startTypeFilter(t);
+                        ev.accepted = true;
                     }
+                }
 
-                    // Whisper-thin 2px animated gold sync bar along header bottom while transferring
-                    Item {
-                        id: headerSyncTrack
-                        readonly property bool active: !!Daemon.progress.active || (Daemon.syncHealth.state || "") === "syncing"
-                        readonly property double bytesTotal: Number(Daemon.progress.bytes_total || 0)
-                        readonly property double bytesDone: Number(Daemon.progress.bytes_done || 0)
-                        readonly property bool determinate: bytesTotal > 0 && bytesDone >= 0
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        height: 2
-                        clip: true
-                        opacity: active ? 1.0 : 0.0
-                        Behavior on opacity { NumberAnimation { duration: 220 } }
+                ColumnLayout {
+                    anchors.fill: parent
+                    spacing: 0
 
+                    // === UNIFIED 52px FOLIO TOP PATH BAR (pwd breadcrumbs <-> live in-place search/filter) ===
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 52
+                        color: Theme.background
                         Rectangle {
-                            anchors.fill: parent
-                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
+                            anchors.bottom: parent.bottom
+                            width: parent.width
+                            height: 1
+                            color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.10)
                         }
 
-                        Rectangle {
-                            visible: headerSyncTrack.determinate
-                            height: parent.height
-                            width: Math.max(24, parent.width * Math.min(1.0, headerSyncTrack.bytesDone / Math.max(1, headerSyncTrack.bytesTotal)))
-                            color: Theme.accent
-                            Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-                        }
+                        // Whisper-thin 2px animated gold sync bar along top bar bottom while active
+                        Item {
+                            id: headerSyncTrack
+                            readonly property bool active: !!Daemon.progress.active || (Daemon.syncHealth.state || "") === "syncing"
+                            readonly property double bytesTotal: Number(Daemon.progress.bytes_total || 0)
+                            readonly property double bytesDone: Number(Daemon.progress.bytes_done || 0)
+                            readonly property bool determinate: bytesTotal > 0 && bytesDone >= 0
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: 2
+                            clip: true
+                            opacity: active ? 1.0 : 0.0
+                            Behavior on opacity { NumberAnimation { duration: 220 } }
 
-                        Rectangle {
-                            id: sweepBar
-                            visible: !headerSyncTrack.determinate && headerSyncTrack.active
-                            width: Math.max(80, parent.width * 0.28)
-                            height: parent.height
-                            radius: 1
-                            color: Theme.accent
-                            property real progressPos: 0.0
-                            x: (parent.width + width) * progressPos - width
-                            SequentialAnimation on progressPos {
-                                running: sweepBar.visible
-                                loops: Animation.Infinite
-                                NumberAnimation { from: 0.0; to: 1.0; duration: 1150; easing.type: Easing.InOutSine }
+                            Rectangle {
+                                anchors.fill: parent
+                                color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
+                            }
+                            Rectangle {
+                                visible: headerSyncTrack.determinate
+                                height: parent.height
+                                width: Math.max(24, parent.width * Math.min(1.0, headerSyncTrack.bytesDone / Math.max(1, headerSyncTrack.bytesTotal)))
+                                color: Theme.accent
+                                Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+                            }
+                            Rectangle {
+                                id: sweepBar
+                                visible: !headerSyncTrack.determinate && headerSyncTrack.active
+                                width: Math.max(80, parent.width * 0.28)
+                                height: parent.height
+                                radius: 1
+                                color: Theme.accent
+                                property real progressPos: 0.0
+                                x: (parent.width + width) * progressPos - width
+                                SequentialAnimation on progressPos {
+                                    running: sweepBar.visible
+                                    loops: Animation.Infinite
+                                    NumberAnimation { from: 0.0; to: 1.0; duration: 1150; easing.type: Easing.InOutSine }
+                                }
                             }
                         }
-                    }
-
-                    ColumnLayout {
-                        id: filesToolbarCol
-                        anchors.fill: parent
-                        anchors.leftMargin: root.pageMargin
-                        anchors.rightMargin: root.pageMargin
-                        anchors.topMargin: 12
-                        anchors.bottomMargin: 12
-                        spacing: 10
 
                         RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
+                            anchors.fill: parent
+                            anchors.leftMargin: root.pageMargin
+                            anchors.rightMargin: root.pageMargin - 4
+                            spacing: 6
 
-                            ActionBtn {
-                                visible: Daemon.currentPath.length > 0
-                                subtle: true
-                                text: "←"
-                                implicitWidth: 32
-                                onClicked: Daemon.navigateUp()
+                            // Live 3-State Sync Dot (always calmly accessible)
+                            Item {
+                                id: headerStatusDot
+                                Layout.preferredWidth: 16
+                                Layout.preferredHeight: 16
+                                readonly property string healthState: Daemon.syncHealth.state || (Daemon.trustedPeers.length === 0 ? "unpaired" : "idle")
+                                readonly property int syncedCount: Number(Daemon.syncHealth.synced_peers || 0)
+                                readonly property int totalCount: Number(Daemon.syncHealth.total_peers || Daemon.trustedPeers.length)
+                                readonly property bool isSyncing: healthState === "syncing" || !!Daemon.progress.active
+                                readonly property bool isPending: healthState === "pending"
+                                readonly property bool isSynced: healthState === "synced"
+
+                                Rectangle {
+                                    id: dotCircle
+                                    anchors.centerIn: parent
+                                    width: 8
+                                    height: 8
+                                    radius: 4
+                                    color: (headerStatusDot.isSyncing || headerStatusDot.isPending)
+                                           ? root.amberColor
+                                           : (headerStatusDot.isSynced
+                                              ? Theme.success
+                                              : Qt.rgba(Theme.muted.r, Theme.muted.g, Theme.muted.b, 0.45))
+                                    Behavior on color { ColorAnimation { duration: 240 } }
+
+                                    SequentialAnimation on opacity {
+                                        running: headerStatusDot.isSyncing
+                                        loops: Animation.Infinite
+                                        NumberAnimation { from: 1.0; to: 0.30; duration: 650; easing.type: Easing.InOutSine }
+                                        NumberAnimation { from: 0.30; to: 1.0; duration: 650; easing.type: Easing.InOutSine }
+                                        onRunningChanged: if (!running) dotCircle.opacity = 1.0
+                                    }
+                                }
+                                MouseArea {
+                                    id: dotArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (Daemon.trustedPeers.length === 0) root.currentTab = 1;
+                                        else if (!headerStatusDot.isSyncing) Daemon.syncNow();
+                                    }
+                                }
+                                ToolTip.visible: dotArea.containsMouse
+                                ToolTip.delay: 180
+                                ToolTip.text: headerStatusDot.isSyncing
+                                              ? ("Syncing" + (Daemon.progress.current_file ? (" " + Daemon.progress.current_file) : "")
+                                                 + (Number(Daemon.progress.speed_bps || 0) > 0
+                                                    ? (" · " + Daemon.formatBytes(Daemon.progress.speed_bps) + "/s")
+                                                    : "…"))
+                                              : headerStatusDot.isPending
+                                                ? ("Waiting to sync (" + headerStatusDot.syncedCount + "/" + headerStatusDot.totalCount + " devices up to date) — click to sync")
+                                                : headerStatusDot.isSynced
+                                                  ? ("Synced across " + (headerStatusDot.totalCount === 1 ? "paired device" : ("all " + headerStatusDot.totalCount + " devices")))
+                                                  : Daemon.trustedPeers.length === 0
+                                                    ? "No paired devices yet — open Pairing"
+                                                    : "No paired devices nearby · Click to check"
                             }
 
-                            // Breadcrumb Trail + Live 3-State Sync Dot
-                            Item {
+                            // Back / Forward history arrows (Folio style)
+                            IconToolBtn {
+                                visible: !root.searchActive && (Daemon.canGoBack || Daemon.canGoForward)
+                                glyphName: "back"
+                                tipText: "Back (Alt+←)"
+                                btnEnabled: Daemon.canGoBack
+                                onClicked: Daemon.goBack()
+                            }
+                            IconToolBtn {
+                                visible: !root.searchActive && (Daemon.canGoBack || Daemon.canGoForward)
+                                glyphName: "forward"
+                                tipText: "Forward (Alt+→)"
+                                btnEnabled: Daemon.canGoForward
+                                onClicked: Daemon.goForward()
+                            }
+
+                            // MODE A: Folio-style scrollable pwd path breadcrumbs (keeps current folder at tail!)
+                            Flickable {
+                                id: crumbFlick
+                                visible: !root.searchActive
                                 Layout.fillWidth: true
+                                Layout.fillHeight: true
                                 Layout.minimumWidth: 80
-                                implicitHeight: 32
+                                contentWidth: Math.max(width, crumbRow.implicitWidth + 8)
                                 clip: true
+                                boundsBehavior: Flickable.StopAtBounds
+                                function revealEnd() { contentX = Math.max(0, contentWidth - width); }
+                                onContentWidthChanged: revealEnd()
+                                onWidthChanged: revealEnd()
 
                                 Row {
+                                    id: crumbRow
+                                    x: 2
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 6
+                                    spacing: 8
+
                                     Text {
-                                        text: "My Files"
-                                        color: Daemon.currentPath.length === 0 ? Theme.foreground : Theme.muted
-                                        font.pixelSize: 16
-                                        font.weight: Font.DemiBold
+                                        text: "Vault"
+                                        color: Daemon.currentPath.length === 0
+                                               ? Theme.foreground
+                                               : (vaultCrumbMa.containsMouse ? Theme.foreground : Theme.muted)
+                                        font.pixelSize: 14
+                                        font.weight: Daemon.currentPath.length === 0 ? Font.DemiBold : Font.Normal
                                         MouseArea {
+                                            id: vaultCrumbMa
                                             anchors.fill: parent
+                                            anchors.margins: -4
+                                            hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: Daemon.browsePath("")
                                         }
-                                    }
-
-                                    Item {
-                                        id: headerStatusDot
-                                        visible: Daemon.currentPath.length === 0
-                                        width: 18
-                                        height: 18
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        readonly property string healthState: Daemon.syncHealth.state || (Daemon.trustedPeers.length === 0 ? "unpaired" : "idle")
-                                        readonly property int syncedCount: Number(Daemon.syncHealth.synced_peers || 0)
-                                        readonly property int totalCount: Number(Daemon.syncHealth.total_peers || Daemon.trustedPeers.length)
-                                        readonly property bool isSyncing: healthState === "syncing" || !!Daemon.progress.active
-                                        readonly property bool isPending: healthState === "pending"
-                                        readonly property bool isSynced: healthState === "synced"
-
-                                        Rectangle {
-                                            id: dotCircle
-                                            anchors.centerIn: parent
-                                            width: 8
-                                            height: 8
-                                            radius: 4
-                                            color: (headerStatusDot.isSyncing || headerStatusDot.isPending)
-                                                   ? root.amberColor
-                                                   : (headerStatusDot.isSynced
-                                                      ? Theme.success
-                                                      : Qt.rgba(Theme.muted.r, Theme.muted.g, Theme.muted.b, 0.48))
-                                            Behavior on color { ColorAnimation { duration: 240 } }
-
-                                            SequentialAnimation on opacity {
-                                                running: headerStatusDot.isSyncing
-                                                loops: Animation.Infinite
-                                                NumberAnimation { from: 1.0; to: 0.32; duration: 650; easing.type: Easing.InOutSine }
-                                                NumberAnimation { from: 0.32; to: 1.0; duration: 650; easing.type: Easing.InOutSine }
-                                                onRunningChanged: if (!running) dotCircle.opacity = 1.0
-                                            }
-                                        }
-
-                                        MouseArea {
-                                            id: dotArea
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                if (Daemon.trustedPeers.length === 0) {
-                                                    root.currentTab = 1;
-                                                } else if (!headerStatusDot.isSyncing) {
-                                                    Daemon.syncNow();
-                                                }
-                                            }
-                                        }
-
-                                        ToolTip.visible: dotArea.containsMouse
-                                        ToolTip.delay: 180
-                                        ToolTip.text: headerStatusDot.isSyncing
-                                                      ? ("Syncing" + (Daemon.progress.current_file ? (" " + Daemon.progress.current_file) : "")
-                                                         + (Number(Daemon.progress.speed_bps || 0) > 0
-                                                            ? (" · " + Daemon.formatBytes(Daemon.progress.speed_bps) + "/s")
-                                                            : "…"))
-                                                      : headerStatusDot.isPending
-                                                        ? ("Waiting to sync (" + headerStatusDot.syncedCount + "/" + headerStatusDot.totalCount + " devices up to date) — click to sync")
-                                                        : headerStatusDot.isSynced
-                                                          ? ("Synced across " + (headerStatusDot.totalCount === 1 ? "paired device" : ("all " + headerStatusDot.totalCount + " devices")))
-                                                          : Daemon.trustedPeers.length === 0
-                                                            ? "No paired devices yet — open Pairing"
-                                                            : "No paired devices nearby · Click to check"
                                     }
 
                                     Repeater {
@@ -1215,20 +1451,31 @@ ApplicationWindow {
                                         delegate: Row {
                                             required property int index
                                             required property string modelData
-                                            spacing: 6
-                                            Text { text: "›"; color: Theme.muted; font.pixelSize: 15 }
+                                            readonly property bool isLast: index === (Daemon.currentPath.split("/").length - 1)
+                                            spacing: 8
                                             Text {
-                                                property bool isLast: index === (Daemon.currentPath.split("/").length - 1)
+                                                text: "/"
+                                                color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.30)
+                                                font.pixelSize: 14
+                                            }
+                                            Text {
                                                 text: modelData
-                                                color: isLast ? Theme.foreground : Theme.muted
-                                                font.pixelSize: 15
+                                                color: isLast
+                                                       ? Theme.foreground
+                                                       : (segCrumbMa.containsMouse ? Theme.foreground : Theme.muted)
+                                                font.pixelSize: 14
                                                 font.weight: isLast ? Font.DemiBold : Font.Normal
                                                 MouseArea {
+                                                    id: segCrumbMa
                                                     anchors.fill: parent
-                                                    cursorShape: Qt.PointingHandCursor
+                                                    anchors.margins: -4
+                                                    hoverEnabled: true
+                                                    cursorShape: isLast ? Qt.ArrowCursor : Qt.PointingHandCursor
                                                     onClicked: {
-                                                        const parts = Daemon.currentPath.split("/");
-                                                        Daemon.browsePath(parts.slice(0, index + 1).join("/"));
+                                                        if (!isLast) {
+                                                            const parts = Daemon.currentPath.split("/");
+                                                            Daemon.browsePath(parts.slice(0, index + 1).join("/"));
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1237,788 +1484,989 @@ ApplicationWindow {
                                 }
                             }
 
-                            // Inline controls on wide windows
-                            TextField {
-                                id: searchFieldWide
-                                visible: !mainStack.stackToolbar
-                                Layout.preferredWidth: Math.min(190, Math.max(120, mainStack.width * 0.21))
-                                Layout.minimumWidth: 100
-                                implicitHeight: 32
-                                placeholderText: "Search (/)"
-                                text: Daemon.searchQuery
-                                onTextChanged: if (text !== Daemon.searchQuery) Daemon.setSearchQuery(text)
-                                Keys.onEscapePressed: { Daemon.setSearchQuery(""); focus = false; }
-                                Keys.onDownPressed: {
-                                    if (root.sortedFileEntries.length > 0) {
-                                        focus = false;
-                                        root.moveFocusTo(0, false);
+                            // MODE B: Folio-style in-place PathBar Search / Live Filter Field
+                            Rectangle {
+                                visible: root.searchActive
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 120
+                                height: 32
+                                radius: Math.min(7, Math.max(4, Theme.radius))
+                                color: Theme.surface
+                                border.width: 1
+                                border.color: pathSearchField.activeFocus ? Theme.accent : Theme.border
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 8
+                                    spacing: 8
+
+                                    Glyph {
+                                        name: "search"
+                                        size: 14
+                                        color: Theme.accent
                                     }
-                                }
-                                color: Theme.foreground
-                                placeholderTextColor: Theme.muted
-                                font.pixelSize: 13
-                                leftPadding: 11
-                                rightPadding: 11
-                                background: Rectangle {
-                                    radius: 8
-                                    color: Theme.surface
-                                    border.width: 1
-                                    border.color: parent.activeFocus ? Theme.accent : Theme.border
+
+                                    TextInput {
+                                        id: pathSearchField
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 60
+                                        color: Theme.foreground
+                                        selectionColor: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
+                                        selectedTextColor: Theme.foreground
+                                        font.pixelSize: 13
+                                        clip: true
+                                        verticalAlignment: TextInput.AlignVCenter
+                                        onTextEdited: {
+                                            if (root.filterMode) {
+                                                root.localFilter = text;
+                                            } else {
+                                                searchDebounce.restart();
+                                            }
+                                        }
+                                        // Folio magic: pressing "/" while filtering escalates to recursive search!
+                                        Keys.onPressed: function(ev) {
+                                            if (root.filterMode && ev.text === "/") {
+                                                root.openRecursiveSearch();
+                                                ev.accepted = true;
+                                            }
+                                        }
+                                        Keys.onEscapePressed: root.closeSearch(true)
+                                        Keys.onDownPressed: {
+                                            searchDebounce.stop();
+                                            if (!root.filterMode && text.trim() !== Daemon.searchQuery) {
+                                                Daemon.setSearchQuery(text.trim());
+                                            }
+                                            if (root.sortedFileEntries.length > 0) {
+                                                vaultKeyScope.forceActiveFocus();
+                                                root.keyboardMode = true;
+                                                root.moveFocusTo(0, false);
+                                            }
+                                        }
+                                        onAccepted: {
+                                            searchDebounce.stop();
+                                            if (root.filterMode) {
+                                                // Folio openFirst(): Enter while narrowing opens top match directly!
+                                                if (text.trim().length === 0) {
+                                                    root.closeSearch(true);
+                                                } else if (root.sortedFileEntries.length > 0) {
+                                                    const first = root.sortedFileEntries[0];
+                                                    root.closeSearch(true);
+                                                    root.openItemDefault(first);
+                                                }
+                                            } else {
+                                                Daemon.setSearchQuery(text.trim());
+                                                if (text.trim().length === 0) {
+                                                    root.closeSearch(true);
+                                                } else {
+                                                    vaultKeyScope.forceActiveFocus();
+                                                    if (root.sortedFileEntries.length > 0) {
+                                                        root.keyboardMode = true;
+                                                        root.moveFocusTo(0, false);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Quiet right-aligned scope label that stays visible while typing (Folio PathBar signature!)
+                                    Text {
+                                        visible: parent.width > 240
+                                        text: root.filterMode
+                                              ? ("Filter " + root.currentFolderDisplayName)
+                                              : ("Search " + root.currentFolderDisplayName + " and below")
+                                        color: Theme.muted
+                                        font.pixelSize: 11
+                                        opacity: 0.78
+                                        elide: Text.ElideRight
+                                        Layout.maximumWidth: 210
+                                    }
+
+                                    Rectangle {
+                                        Layout.preferredWidth: 20
+                                        Layout.preferredHeight: 20
+                                        radius: 4
+                                        color: clearSearchMa.containsMouse ? Theme.surfaceAlt : "transparent"
+                                        Glyph { anchors.centerIn: parent; name: "close"; size: 12; color: Theme.muted }
+                                        MouseArea {
+                                            id: clearSearchMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.closeSearch(true)
+                                        }
+                                    }
                                 }
                             }
 
-                            ActionBtn {
-                                visible: !mainStack.stackToolbar
-                                subtle: true
-                                text: "New folder"
+                            // Compact right-hand tools (quiet icon buttons + primary actions)
+                            IconToolBtn {
+                                visible: !root.searchActive
+                                glyphName: "search"
+                                tipText: "Search Vault and below (/)"
+                                onClicked: root.openRecursiveSearch()
+                            }
+
+                            IconToolBtn {
+                                id: sortToolBtn
+                                glyphName: "sort"
+                                tipText: "Sort order (Ctrl+S)"
+                                active: sortPopup.opened
+                                onClicked: sortPopup.openBelow(sortToolBtn)
+                            }
+
+                            IconToolBtn {
+                                glyphName: "folder-plus"
+                                tipText: "New folder (Ctrl+Shift+N)"
+                                active: root.showNewFolderBar
                                 onClicked: {
                                     root.showNewFolderBar = !root.showNewFolderBar;
                                     if (root.showNewFolderBar) {
                                         inlineFolderName.text = "";
                                         inlineFolderName.forceActiveFocus();
+                                    } else {
+                                        vaultKeyScope.forceActiveFocus();
                                     }
                                 }
                             }
 
                             ActionBtn {
-                                visible: !mainStack.stackToolbar
+                                visible: !mainStack.compactTopBar
+                                implicitHeight: 28
+                                leftPadding: 10
+                                rightPadding: 10
+                                font.pixelSize: 12
                                 text: "+ Folder"
                                 onClicked: root.openFolderPicker()
                             }
 
                             ActionBtn {
-                                visible: !mainStack.stackToolbar
-                                text: "+ Files"
+                                implicitHeight: 28
+                                leftPadding: 10
+                                rightPadding: 10
+                                font.pixelSize: 12
+                                text: mainStack.compactTopBar ? "+" : "+ Files"
                                 primary: true
                                 onClicked: Daemon.pickAndImportFiles()
                             }
                         }
+                    }
 
-                        // Compact second row on narrow / tiled windows
-                        Flow {
-                            visible: mainStack.stackToolbar
-                            Layout.fillWidth: true
-                            spacing: 8
+                    // Slim Live Activity Banner (Copying / Indexing / Syncing — only visible when active!)
+                    Rectangle {
+                        visible: !!Daemon.progress.active
+                        Layout.fillWidth: true
+                        height: 32
+                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.08)
+                        Rectangle {
+                            anchors.bottom: parent.bottom
+                            width: parent.width
+                            height: 1
+                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
+                        }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: root.pageMargin
+                            anchors.rightMargin: root.pageMargin
+                            spacing: 10
 
-                            TextField {
-                                id: searchFieldCompact
-                                width: Math.min(200, Math.max(120, filesToolbarCol.width * 0.42))
-                                height: 32
-                                placeholderText: "Search..."
-                                text: Daemon.searchQuery
-                                onTextChanged: if (text !== Daemon.searchQuery) Daemon.setSearchQuery(text)
-                                Keys.onEscapePressed: { Daemon.setSearchQuery(""); focus = false; }
-                                Keys.onDownPressed: {
-                                    if (root.sortedFileEntries.length > 0) {
-                                        focus = false;
-                                        root.moveFocusTo(0, false);
+                            Rectangle {
+                                Layout.preferredWidth: 6
+                                Layout.preferredHeight: 6
+                                radius: 3
+                                color: Theme.accent
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                elide: Text.ElideMiddle
+                                color: Theme.foreground
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                                text: {
+                                    const ph = String(Daemon.progress.phase || "syncing");
+                                    const verb = root.activityVerb(ph);
+                                    const file = String(Daemon.progress.current_file || "");
+                                    const peer = String(Daemon.progress.peer_name || "");
+                                    if ((ph === "importing" || ph === "indexing") && file.length > 0) {
+                                        return verb + " " + file;
                                     }
+                                    if (peer.length > 0 && file.length > 0 && file.indexOf(peer) < 0) {
+                                        return verb + " with " + peer + " · " + file;
+                                    }
+                                    if (peer.length > 0) return verb + " with " + peer + "…";
+                                    return file.length > 0 ? (verb + " " + file) : (verb + "…");
                                 }
+                            }
+
+                            Text {
+                                color: Theme.accent
+                                font.pixelSize: 11
+                                font.family: "monospace"
+                                text: {
+                                    const fd = Number(Daemon.progress.files_done || 0);
+                                    const ft = Number(Daemon.progress.files_total || 0);
+                                    const bd = Number(Daemon.progress.bytes_done || 0);
+                                    const bt = Number(Daemon.progress.bytes_total || 0);
+                                    const spd = Number(Daemon.progress.speed_bps || 0);
+                                    let parts = [];
+                                    if (ft > 0) parts.push(fd + " / " + ft);
+                                    if (bt > 0) parts.push(Daemon.formatBytes(bd) + " / " + Daemon.formatBytes(bt));
+                                    if (spd > 0) parts.push(Daemon.formatBytes(spd) + "/s");
+                                    return parts.join(" · ");
+                                }
+                            }
+
+                            ActionBtn {
+                                subtle: true
+                                text: "Cancel"
+                                implicitHeight: 22
+                                font.pixelSize: 11
+                                onClicked: Daemon.cancelTransfer()
+                            }
+                        }
+                    }
+
+                    // Inline Conflicts Banner (visible ONLY when a sync conflict needs your decision)
+                    Rectangle {
+                        visible: Daemon.conflicts.length > 0
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: conflictBannerCol.implicitHeight + 18
+                        implicitHeight: conflictBannerCol.implicitHeight + 18
+                        color: Qt.rgba(root.amberColor.r, root.amberColor.g, root.amberColor.b, 0.10)
+                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Qt.rgba(root.amberColor.r, root.amberColor.g, root.amberColor.b, 0.35) }
+                        ColumnLayout {
+                            id: conflictBannerCol
+                            anchors.fill: parent
+                            anchors.leftMargin: root.pageMargin
+                            anchors.rightMargin: root.pageMargin
+                            anchors.topMargin: 9
+                            anchors.bottomMargin: 9
+                            spacing: 8
+                            Text {
+                                text: "Sync conflict (" + Daemon.conflicts.length + ") — choose which version to keep"
+                                color: root.amberColor
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                            Repeater {
+                                model: Daemon.conflicts
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 1
+                                        Text { text: modelData.canonical_rel_path; color: Theme.foreground; font.pixelSize: 13; elide: Text.ElideMiddle; Layout.fillWidth: true }
+                                        Text { text: modelData.conflict_rel_path; color: Theme.muted; font.pixelSize: 11; elide: Text.ElideMiddle; Layout.fillWidth: true }
+                                    }
+                                    ActionBtn { text: "Keep Main"; implicitHeight: 26; font.pixelSize: 12; onClicked: Daemon.resolveConflict(modelData.folder_id, modelData.conflict_rel_path, "keep_canonical") }
+                                    ActionBtn { text: "Keep Copy"; implicitHeight: 26; font.pixelSize: 12; positive: true; onClicked: Daemon.resolveConflict(modelData.folder_id, modelData.conflict_rel_path, "keep_conflict") }
+                                }
+                            }
+                        }
+                    }
+
+                    // Crisp inline New Folder bar
+                    Rectangle {
+                        visible: root.showNewFolderBar
+                        Layout.fillWidth: true
+                        height: 46
+                        color: Theme.surface
+                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: root.pageMargin
+                            anchors.rightMargin: root.pageMargin
+                            spacing: 10
+                            Glyph { name: "folder-plus"; size: 16; color: Theme.accent }
+                            TextField {
+                                id: inlineFolderName
+                                Layout.fillWidth: true
+                                implicitHeight: 30
+                                placeholderText: "New folder name..."
                                 color: Theme.foreground
                                 placeholderTextColor: Theme.muted
                                 font.pixelSize: 13
                                 leftPadding: 10
                                 rightPadding: 10
                                 background: Rectangle {
-                                    radius: 8
-                                    color: Theme.surface
+                                    radius: Math.min(7, Math.max(4, Theme.radius))
+                                    color: Theme.background
                                     border.width: 1
                                     border.color: parent.activeFocus ? Theme.accent : Theme.border
                                 }
+                                Keys.onEscapePressed: { root.showNewFolderBar = false; vaultKeyScope.forceActiveFocus(); }
+                                onAccepted: {
+                                    if (text.trim().length > 0) {
+                                        Daemon.createFolder(text.trim());
+                                        text = "";
+                                        root.showNewFolderBar = false;
+                                        vaultKeyScope.forceActiveFocus();
+                                    }
+                                }
+                            }
+                            ActionBtn {
+                                text: "Create"
+                                primary: true
+                                implicitHeight: 28
+                                font.pixelSize: 12
+                                onClicked: {
+                                    if (inlineFolderName.text.trim().length > 0) {
+                                        Daemon.createFolder(inlineFolderName.text.trim());
+                                        inlineFolderName.text = "";
+                                        root.showNewFolderBar = false;
+                                        vaultKeyScope.forceActiveFocus();
+                                    }
+                                }
+                            }
+                            ActionBtn {
+                                subtle: true
+                                text: "Cancel"
+                                implicitHeight: 28
+                                font.pixelSize: 12
+                                onClicked: { root.showNewFolderBar = false; vaultKeyScope.forceActiveFocus(); }
+                            }
+                        }
+                    }
+
+                    // Contextual Batch Selection Bar (appears ONLY for 2+ selected items — zero layout jump on single clicks!)
+                    Rectangle {
+                        visible: root.selectedPaths.length >= 2 && root.sortedFileEntries.length > 0
+                        Layout.fillWidth: true
+                        height: 36
+                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
+                        Rectangle {
+                            anchors.bottom: parent.bottom
+                            width: parent.width
+                            height: 1
+                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.25)
+                        }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: root.pageMargin
+                            anchors.rightMargin: root.pageMargin - 4
+                            spacing: 10
+
+                            Text {
+                                text: {
+                                    const n = root.selectedPaths.length;
+                                    return root.selectedTotalBytes > 0
+                                           ? (n + " selected · " + Daemon.formatBytes(root.selectedTotalBytes))
+                                           : (n + " selected");
+                                }
+                                color: Theme.foreground
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
                             }
 
                             ActionBtn {
                                 subtle: true
-                                text: "New folder"
-                                onClicked: {
-                                    root.showNewFolderBar = !root.showNewFolderBar;
-                                    if (root.showNewFolderBar) {
-                                        inlineFolderName.text = "";
-                                        inlineFolderName.forceActiveFocus();
-                                    }
-                                }
+                                implicitHeight: 24
+                                font.pixelSize: 12
+                                text: root.allSelected ? "Deselect all" : "Select all"
+                                onClicked: root.allSelected ? root.clearSelection(false) : root.selectAllEntries()
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            ActionBtn {
+                                implicitHeight: 24
+                                font.pixelSize: 12
+                                text: "Move"
+                                onClicked: root.startMoveSelected()
                             }
 
                             ActionBtn {
-                                text: "+ Folder"
-                                onClicked: root.openFolderPicker()
+                                danger: true
+                                implicitHeight: 24
+                                font.pixelSize: 12
+                                text: "Delete"
+                                onClicked: root.startDeleteSelected()
                             }
 
-                            ActionBtn {
-                                text: "+ Files"
-                                primary: true
-                                onClicked: Daemon.pickAndImportFiles()
+                            IconToolBtn {
+                                glyphName: "close"
+                                tipText: "Clear selection (Esc)"
+                                onClicked: root.clearSelection(false)
                             }
                         }
                     }
-                }
 
-                // Slim Live Activity Banner (Copying / Indexing / Syncing — only visible when active!)
-                Rectangle {
-                    visible: !!Daemon.progress.active
-                    Layout.fillWidth: true
-                    height: 36
-                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.08)
+                    // Quiet Sortable Column Header Strip (Folio alignment: Name left, Size right, Modified left)
                     Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
-                    }
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: root.pageMargin
-                        anchors.rightMargin: root.pageMargin
-                        spacing: 10
-
+                        visible: root.sortedFileEntries.length > 0
+                        Layout.fillWidth: true
+                        height: 28
+                        color: Theme.background
                         Rectangle {
-                            width: 7
-                            height: 7
-                            radius: 4
-                            color: Theme.accent
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            elide: Text.ElideMiddle
-                            color: Theme.foreground
-                            font.pixelSize: 12
-                            font.weight: Font.Medium
-                            text: {
-                                const ph = String(Daemon.progress.phase || "syncing");
-                                const verb = root.activityVerb(ph);
-                                const file = String(Daemon.progress.current_file || "");
-                                const peer = String(Daemon.progress.peer_name || "");
-                                if ((ph === "importing" || ph === "indexing") && file.length > 0) {
-                                    return verb + " " + file;
-                                }
-                                if (peer.length > 0 && file.length > 0 && file.indexOf(peer) < 0) {
-                                    return verb + " with " + peer + " · " + file;
-                                }
-                                if (peer.length > 0) return verb + " with " + peer + "…";
-                                return file.length > 0 ? (verb + " " + file) : (verb + "…");
-                            }
-                        }
-
-                        Text {
-                            color: Theme.accent
-                            font.pixelSize: 12
-                            font.family: "monospace"
-                            text: {
-                                const fd = Number(Daemon.progress.files_done || 0);
-                                const ft = Number(Daemon.progress.files_total || 0);
-                                const bd = Number(Daemon.progress.bytes_done || 0);
-                                const bt = Number(Daemon.progress.bytes_total || 0);
-                                const spd = Number(Daemon.progress.speed_bps || 0);
-                                let parts = [];
-                                if (ft > 0) parts.push(fd + " / " + ft);
-                                if (bt > 0) parts.push(Daemon.formatBytes(bd) + " / " + Daemon.formatBytes(bt));
-                                if (spd > 0) parts.push(Daemon.formatBytes(spd) + "/s");
-                                return parts.join(" · ");
-                            }
-                        }
-
-                        ActionBtn {
-                            subtle: true
-                            text: "Cancel"
-                            implicitHeight: 24
-                            onClicked: Daemon.cancelTransfer()
-                        }
-                    }
-                }
-
-                // Inline Conflicts Banner (visible ONLY when a sync conflict needs your decision!)
-                Rectangle {
-                    visible: Daemon.conflicts.length > 0
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: conflictBannerCol.implicitHeight + 20
-                    implicitHeight: conflictBannerCol.implicitHeight + 20
-                    color: Qt.rgba(root.amberColor.r, root.amberColor.g, root.amberColor.b, 0.10)
-                    Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Qt.rgba(root.amberColor.r, root.amberColor.g, root.amberColor.b, 0.35) }
-                    ColumnLayout {
-                        id: conflictBannerCol
-                        anchors.fill: parent
-                        anchors.leftMargin: root.pageMargin
-                        anchors.rightMargin: root.pageMargin
-                        anchors.topMargin: 10
-                        anchors.bottomMargin: 10
-                        spacing: 8
-                        Text {
-                            text: "Sync conflict (" + Daemon.conflicts.length + ") — choose which version to keep"
-                            color: root.amberColor
-                            font.pixelSize: 13
-                            font.weight: Font.DemiBold
-                        }
-                        Repeater {
-                            model: Daemon.conflicts
-                            delegate: RowLayout {
-                                required property var modelData
-                                Layout.fillWidth: true
-                                spacing: 10
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 1
-                                    Text { text: modelData.canonical_rel_path; color: Theme.foreground; font.pixelSize: 13; elide: Text.ElideMiddle; Layout.fillWidth: true }
-                                    Text { text: modelData.conflict_rel_path; color: Theme.muted; font.pixelSize: 11; elide: Text.ElideMiddle; Layout.fillWidth: true }
-                                }
-                                ActionBtn { text: "Keep Main"; onClicked: Daemon.resolveConflict(modelData.folder_id, modelData.conflict_rel_path, "keep_canonical") }
-                                ActionBtn { text: "Keep Copy"; positive: true; onClicked: Daemon.resolveConflict(modelData.folder_id, modelData.conflict_rel_path, "keep_conflict") }
-                            }
-                        }
-                    }
-                }
-
-                // Crisp inline New Folder bar
-                Rectangle {
-                    visible: root.showNewFolderBar
-                    Layout.fillWidth: true
-                    height: 52
-                    color: Theme.surface
-                    Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: root.pageMargin
-                        anchors.rightMargin: root.pageMargin
-                        spacing: 10
-                        Text { text: "▣"; color: Theme.accent; font.pixelSize: 15 }
-                        TextField {
-                            id: inlineFolderName
-                            Layout.fillWidth: true
-                            implicitHeight: 32
-                            placeholderText: "New folder name..."
-                            color: Theme.foreground
-                            placeholderTextColor: Theme.muted
-                            font.pixelSize: 13
-                            leftPadding: 10
-                            rightPadding: 10
-                            background: Rectangle {
-                                radius: 8
-                                color: Theme.background
-                                border.width: 1
-                                border.color: parent.activeFocus ? Theme.accent : Theme.border
-                            }
-                            Keys.onEscapePressed: root.showNewFolderBar = false
-                            onAccepted: {
-                                if (text.trim().length > 0) {
-                                    Daemon.createFolder(text.trim());
-                                    text = "";
-                                    root.showNewFolderBar = false;
-                                }
-                            }
-                        }
-                        ActionBtn {
-                            text: "Create"
-                            primary: true
-                            onClicked: {
-                                if (inlineFolderName.text.trim().length > 0) {
-                                    Daemon.createFolder(inlineFolderName.text.trim());
-                                    inlineFolderName.text = "";
-                                    root.showNewFolderBar = false;
-                                }
-                            }
-                        }
-                        ActionBtn {
-                            subtle: true
-                            text: "Cancel"
-                            onClicked: root.showNewFolderBar = false
-                        }
-                    }
-                }
-
-                // Contextual Multi-Select Action Bar (appears when 1+ items are selected)
-                Rectangle {
-                    visible: root.hasSelection && root.sortedFileEntries.length > 0
-                    Layout.fillWidth: true
-                    height: 44
-                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.28)
-                    }
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: root.pageMargin + 4
-                        anchors.rightMargin: root.pageMargin + 4
-                        spacing: 10
-
-                        SelectionCheck {
-                            Layout.preferredWidth: 18
-                            Layout.preferredHeight: 18
-                            checked: root.allSelected
-                            partial: root.hasSelection && !root.allSelected
-                            onToggled: root.allSelected ? root.clearSelection(false) : root.selectAllEntries()
-                        }
-
-                        Text {
-                            text: {
-                                const n = root.selectedPaths.length;
-                                const label = n + " selected";
-                                return root.selectedTotalBytes > 0
-                                       ? (label + " · " + Daemon.formatBytes(root.selectedTotalBytes))
-                                       : label;
-                            }
-                            color: Theme.foreground
-                            font.pixelSize: 13
-                            font.weight: Font.DemiBold
-                        }
-
-                        ActionBtn {
-                            subtle: true
-                            implicitHeight: 28
-                            text: root.allSelected ? "Deselect all" : "Select all"
-                            onClicked: root.allSelected ? root.clearSelection(false) : root.selectAllEntries()
-                        }
-
-                        Item { Layout.fillWidth: true }
-
-                        ActionBtn {
-                            visible: root.selectedPaths.length === 1
-                            subtle: true
-                            implicitHeight: 28
-                            text: "Rename"
-                            onClicked: {
-                                const sel = root.selectedEntries();
-                                if (sel.length === 1) root.startRename(sel[0]);
-                            }
-                        }
-
-                        ActionBtn {
-                            implicitHeight: 28
-                            text: "Move"
-                            onClicked: root.startMoveSelected()
-                        }
-
-                        ActionBtn {
-                            danger: true
-                            implicitHeight: 28
-                            text: "Delete"
-                            onClicked: root.startDeleteSelected()
-                        }
-
-                        ActionBtn {
-                            subtle: true
-                            implicitHeight: 28
-                            text: "×"
-                            implicitWidth: 28
-                            ToolTip.visible: hovered
-                            ToolTip.text: "Clear selection (Esc)"
-                            onClicked: root.clearSelection(false)
-                        }
-                    }
-                }
-
-                // Clickable Sortable Column Headers (List View)
-                Rectangle {
-                    visible: root.sortedFileEntries.length > 0
-                    Layout.fillWidth: true
-                    height: 36
-                    color: Theme.background
-                    Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border; opacity: 0.6 }
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: root.pageMargin + 4
-                        anchors.rightMargin: root.pageMargin + 4
-                        spacing: 12
-
-                        SelectionCheck {
-                            Layout.preferredWidth: 18
-                            Layout.preferredHeight: 18
-                            checked: root.allSelected
-                            partial: root.hasSelection && !root.allSelected
-                            onToggled: root.allSelected ? root.clearSelection(false) : root.selectAllEntries()
-                        }
-
-                        Item {
-                            Layout.fillWidth: true
-                            height: parent.height
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "NAME" + (root.sortField === "name" ? (root.sortAsc ? " ↑" : " ↓") : "")
-                                color: root.sortField === "name" ? Theme.accent : Theme.muted
-                                font.pixelSize: 11
-                                font.weight: Font.DemiBold
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.toggleSort("name")
-                            }
-                        }
-
-                        Item {
-                            visible: !mainStack.hideModifiedCol
-                            Layout.preferredWidth: 130
-                            height: parent.height
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "MODIFIED" + (root.sortField === "modified" ? (root.sortAsc ? " ↑" : " ↓") : "")
-                                color: root.sortField === "modified" ? Theme.accent : Theme.muted
-                                font.pixelSize: 11
-                                font.weight: Font.DemiBold
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.toggleSort("modified")
-                            }
-                        }
-
-                        Item {
-                            Layout.preferredWidth: mainStack.hideModifiedCol ? 78 : 96
-                            height: parent.height
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "SIZE" + (root.sortField === "size" ? (root.sortAsc ? " ↑" : " ↓") : "")
-                                color: root.sortField === "size" ? Theme.accent : Theme.muted
-                                font.pixelSize: 11
-                                font.weight: Font.DemiBold
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.toggleSort("size")
-                            }
-                        }
-
-                        Item { Layout.preferredWidth: 136 }
-                    }
-                }
-
-                // Drag & Drop File/Folder Area (holds Empty State, List View, or Visual Grid View)
-                Item {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-
-                    DropArea {
-                        id: dropArea
-                        anchors.fill: parent
-                        onDropped: function(drop) {
-                            if (drop.hasUrls) {
-                                let list = [];
-                                for (let i = 0; i < drop.urls.length; i++) list.push(drop.urls[i].toString());
-                                Daemon.importUrls(list);
-                            }
-                        }
-                    }
-
-                    // Calm Empty State
-                    ColumnLayout {
-                        visible: root.sortedFileEntries.length === 0
-                        anchors.centerIn: parent
-                        width: Math.min(400, parent.width - 48)
-                        spacing: 10
-                        Image {
-                            source: "qrc:/qt/qml/Valise/qml/valise-logo.svg"
-                            sourceSize: Qt.size(44, 44)
-                            width: 44
-                            height: 44
-                            opacity: 0.72
-                            Layout.alignment: Qt.AlignHCenter
-                        }
-                        Text {
-                            text: Daemon.searchQuery.length > 0 ? "No matching files" : "Your vault is empty"
-                            color: Theme.foreground
-                            font.pixelSize: 16
-                            font.weight: Font.Medium
-                            Layout.alignment: Qt.AlignHCenter
-                        }
-                        Text {
-                            text: Daemon.searchQuery.length > 0
-                                  ? "Try a different search term."
-                                  : "Drag & drop files here, drop directly into ~/Valise, or include files and folders."
-                            color: Theme.muted
-                            font.pixelSize: 13
-                            wrapMode: Text.Wrap
-                            horizontalAlignment: Text.AlignHCenter
-                            Layout.fillWidth: true
+                            anchors.bottom: parent.bottom
+                            width: parent.width
+                            height: 1
+                            color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.08)
                         }
                         RowLayout {
-                            visible: Daemon.searchQuery.length === 0
-                            Layout.alignment: Qt.AlignHCenter
-                            Layout.topMargin: 6
-                            spacing: 10
-                            ActionBtn { text: "+ Include Folder"; onClicked: root.openFolderPicker() }
-                            ActionBtn { text: "+ Include Files"; primary: true; onClicked: Daemon.pickAndImportFiles() }
+                            anchors.fill: parent
+                            anchors.leftMargin: root.pageMargin + 2
+                            anchors.rightMargin: root.pageMargin + 2
+                            spacing: 12
+
+                            // Spacer matching 20px row icon slot
+                            Item { Layout.preferredWidth: 20; height: 1 }
+
+                            Item {
+                                Layout.fillWidth: true
+                                height: parent.height
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "NAME" + (root.sortField === "name" ? (root.sortAsc ? " ↑" : " ↓") : "")
+                                    color: root.sortField === "name" ? Theme.accent : Theme.muted
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.9
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.toggleSort("name")
+                                }
+                            }
+
+                            Item {
+                                Layout.preferredWidth: 92
+                                height: parent.height
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.right: parent.right
+                                    text: "SIZE" + (root.sortField === "size" ? (root.sortAsc ? " ↑" : " ↓") : "")
+                                    color: root.sortField === "size" ? Theme.accent : Theme.muted
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.9
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.toggleSort("size")
+                                }
+                            }
+
+                            Item {
+                                visible: !mainStack.hideModifiedCol
+                                Layout.preferredWidth: 106
+                                Layout.leftMargin: 8
+                                height: parent.height
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "MODIFIED" + (root.sortField === "modified" ? (root.sortAsc ? " ↑" : " ↓") : "")
+                                    color: root.sortField === "modified" ? Theme.accent : Theme.muted
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.9
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.toggleSort("modified")
+                                }
+                            }
                         }
                     }
 
-                    // === LIST VIEW ===
-                    ListView {
-                        id: fileList
-                        visible: root.sortedFileEntries.length > 0
-                        anchors.fill: parent
-                        clip: true
-                        model: root.sortedFileEntries
-                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    // Main Vault File Area (Empty State + Compact 34px ListView + Marquee + Drop)
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
 
-                        // Clicking empty area below items clears selection cleanly
-                        MouseArea {
+                        DropArea {
+                            id: dropArea
                             anchors.fill: parent
-                            z: -1
-                            onClicked: root.clearSelection(false)
+                            onDropped: function(drop) {
+                                if (drop.hasUrls) {
+                                    let list = [];
+                                    for (let i = 0; i < drop.urls.length; i++) list.push(drop.urls[i].toString());
+                                    Daemon.importUrls(list);
+                                }
+                            }
                         }
 
-                        delegate: Rectangle {
-                            id: fileRow
-                            required property int index
-                            required property var modelData
-                            readonly property bool isSelected: root.selectedPaths.indexOf(modelData.rel_path) >= 0
-                            readonly property bool isFocused: root.focusedIndex === index
-                            readonly property bool rowHovered: rowHover.hovered
-                                                               || rowCheck.hovered
-                                                               || renameBtn.hovered
-                                                               || moveBtn.hovered
-                                                               || (openBtn.visible && openBtn.hovered)
-                                                               || delBtn.hovered
-                            readonly property bool itemPending: Daemon.pendingPaths.indexOf(modelData.rel_path) >= 0
-                            readonly property bool syncInFlight: !!Daemon.progress.active || (Daemon.syncHealth.state || "") === "syncing"
-                            readonly property bool isImage: !modelData.is_dir && root.isImageExt(modelData.ext)
-                            width: fileList.width
-                            height: 48
-                            color: isSelected
-                                   ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, rowHovered ? 0.18 : 0.13)
-                                   : (rowHovered
-                                      ? Theme.surfaceAlt
-                                      : (itemPending
-                                         ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.065)
-                                         : "transparent"))
-                            Behavior on color { ColorAnimation { duration: 160 } }
-
-                            HoverHandler { id: rowHover }
-
-                            // Crisp left accent rail for keyboard focus / selection
-                            Rectangle {
-                                visible: fileRow.isFocused || fileRow.isSelected
-                                anchors.left: parent.left
-                                anchors.top: parent.top
-                                anchors.bottom: parent.bottom
-                                width: fileRow.isFocused ? 3 : 2
-                                color: Theme.accent
-                                opacity: fileRow.isFocused ? 1.0 : 0.55
+                        // Right-click on empty area opens Vault actions menu
+                        MouseArea {
+                            visible: root.sortedFileEntries.length === 0
+                            anchors.fill: parent
+                            acceptedButtons: Qt.RightButton
+                            onClicked: function(mouse) {
+                                const pt = mapToItem(root.contentItem, mouse.x, mouse.y);
+                                fileContextMenu.openAtPoint(null, pt.x, pt.y);
                             }
+                        }
 
-                            Rectangle {
-                                anchors.bottom: parent.bottom
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.leftMargin: root.pageMargin
-                                anchors.rightMargin: root.pageMargin
-                                height: 1
-                                color: Theme.border
-                                opacity: 0.35
+                        // Calm Empty State
+                        ColumnLayout {
+                            visible: root.sortedFileEntries.length === 0
+                            anchors.centerIn: parent
+                            width: Math.min(380, parent.width - 48)
+                            spacing: 10
+                            Image {
+                                visible: !root.searchActive && Daemon.searchQuery.length === 0 && root.localFilter.length === 0
+                                source: "qrc:/qt/qml/Valise/qml/valise-logo.svg"
+                                sourceSize: Qt.size(40, 40)
+                                width: 40
+                                height: 40
+                                opacity: 0.72
+                                Layout.alignment: Qt.AlignHCenter
                             }
-
-                            MouseArea {
-                                id: rowArea
-                                anchors.fill: parent
-                                acceptedButtons: Qt.LeftButton
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: function(mouse) {
-                                    root.handleItemClick(fileRow.index, fileRow.modelData, mouse.modifiers);
-                                }
-                                onDoubleClicked: root.openItemDefault(fileRow.modelData)
+                            Glyph {
+                                visible: root.searchActive || Daemon.searchQuery.length > 0 || root.localFilter.length > 0
+                                name: "search"
+                                size: 32
+                                color: Theme.muted
+                                opacity: 0.45
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.preferredWidth: 32
+                                Layout.preferredHeight: 32
                             }
-
+                            Text {
+                                text: (Daemon.searchQuery.length > 0 || root.localFilter.length > 0)
+                                      ? ("Nothing matches \"" + (root.filterMode ? root.localFilter : Daemon.searchQuery) + "\"")
+                                      : (Daemon.currentPath.length > 0 ? "This folder is empty" : "Your vault is empty")
+                                color: Theme.foreground
+                                font.pixelSize: 15
+                                font.weight: Font.Medium
+                                Layout.alignment: Qt.AlignHCenter
+                            }
+                            Text {
+                                text: (Daemon.searchQuery.length > 0 || root.localFilter.length > 0)
+                                      ? (root.filterMode ? "Press / to search subfolders too, or Esc to clear." : "Try a different search term or press Esc to clear.")
+                                      : "Drag & drop files here, drop into ~/Valise, or include folders and files."
+                                color: Theme.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.Wrap
+                                horizontalAlignment: Text.AlignHCenter
+                                Layout.fillWidth: true
+                            }
                             RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: root.pageMargin + 4
-                                anchors.rightMargin: root.pageMargin + 4
-                                spacing: 12
+                                visible: Daemon.searchQuery.length === 0 && root.localFilter.length === 0
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.topMargin: 4
+                                spacing: 8
+                                ActionBtn { text: "+ Include Folder"; implicitHeight: 30; onClicked: root.openFolderPicker() }
+                                ActionBtn { text: "+ Include Files"; implicitHeight: 30; primary: true; onClicked: Daemon.pickAndImportFiles() }
+                            }
+                        }
 
-                                // Multi-select checkbox (always aligned; shows on hover or when selecting)
-                                SelectionCheck {
-                                    id: rowCheck
-                                    Layout.preferredWidth: 18
-                                    Layout.preferredHeight: 18
-                                    checked: fileRow.isSelected
-                                    opacity: (fileRow.isSelected || fileRow.rowHovered || root.hasSelection) ? 1.0 : 0.0
-                                    Behavior on opacity { NumberAnimation { duration: 110 } }
-                                    onToggled: root.toggleIndexSelection(fileRow.index)
+                        // === COMPACT 34px FOLIO-STYLE LIST VIEW ===
+                        ListView {
+                            id: fileList
+                            visible: root.sortedFileEntries.length > 0
+                            anchors.fill: parent
+                            topMargin: 4
+                            bottomMargin: 8
+                            clip: true
+                            model: root.sortedFileEntries
+                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                            HoverHandler {
+                                onPointChanged: root.keyboardMode = false
+                            }
+
+                            // Rubber-band marquee drag selection on empty space + empty-space click/right-click
+                            MouseArea {
+                                id: marqueeBand
+                                z: -1
+                                width: fileList.width
+                                height: Math.max(fileList.height, fileList.contentHeight + 16)
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                property point dragStart: Qt.point(0, 0)
+                                property point dragEnd: Qt.point(0, 0)
+                                property bool bandActive: false
+                                property bool bandDragging: false
+                                property bool bandAdding: false
+                                property var bandBefore: []
+
+                                onPressed: function(mouse) {
+                                    vaultKeyScope.forceActiveFocus();
+                                    root.keyboardMode = false;
+                                    if (mouse.button === Qt.RightButton) {
+                                        const pt = mapToItem(root.contentItem, mouse.x, mouse.y);
+                                        fileContextMenu.openAtPoint(null, pt.x, pt.y);
+                                        return;
+                                    }
+                                    const rowIdx = fileList.indexAt(mouse.x, mouse.y);
+                                    if (rowIdx >= 0) {
+                                        mouse.accepted = false;
+                                        return;
+                                    }
+                                    bandActive = true;
+                                    bandDragging = false;
+                                    dragStart = Qt.point(mouse.x, mouse.y);
+                                    dragEnd = dragStart;
+                                    bandAdding = (mouse.modifiers & (Qt.ControlModifier | Qt.AltModifier)) !== 0;
+                                    bandBefore = bandAdding ? root.selectedPaths.slice() : [];
+                                }
+                                onPositionChanged: function(mouse) {
+                                    if (!bandActive) return;
+                                    dragEnd = Qt.point(mouse.x, mouse.y);
+                                    if (!bandDragging && Math.abs(dragEnd.x - dragStart.x) + Math.abs(dragEnd.y - dragStart.y) < 6) {
+                                        return;
+                                    }
+                                    bandDragging = true;
+                                    const topY = Math.min(dragStart.y, dragEnd.y);
+                                    const botY = Math.max(dragStart.y, dragEnd.y);
+                                    const list = root.sortedFileEntries || [];
+                                    let next = bandBefore.slice();
+                                    for (let i = 0; i < list.length; i++) {
+                                        const rowTop = 4 + i * 34;
+                                        const rowBot = rowTop + 34;
+                                        if (rowBot > topY && rowTop < botY) {
+                                            if (next.indexOf(list[i].rel_path) < 0) next.push(list[i].rel_path);
+                                        }
+                                    }
+                                    root.selectedPaths = next;
+                                }
+                                onReleased: function(mouse) {
+                                    if (!bandActive) return;
+                                    const wasDrag = bandDragging;
+                                    bandActive = false;
+                                    bandDragging = false;
+                                    if (!wasDrag && !bandAdding) {
+                                        root.clearSelection(true);
+                                    }
+                                }
+                                onCanceled: {
+                                    bandActive = false;
+                                    bandDragging = false;
                                 }
 
-                                // Clean Icon Tile OR Local Image Thumbnail
                                 Rectangle {
-                                    Layout.preferredWidth: 32
-                                    Layout.preferredHeight: 32
-                                    implicitWidth: 32
-                                    implicitHeight: 32
-                                    radius: 7
-                                    clip: true
-                                    color: Qt.rgba(
-                                        root.fileIconColor(modelData.is_dir, modelData.ext).r,
-                                        root.fileIconColor(modelData.is_dir, modelData.ext).g,
-                                        root.fileIconColor(modelData.is_dir, modelData.ext).b,
-                                        0.14
-                                    )
-                                    Image {
-                                        visible: fileRow.isImage
-                                        anchors.fill: parent
-                                        source: fileRow.isImage ? Daemon.driveItemUrl(modelData.rel_path) : ""
-                                        sourceSize: Qt.size(64, 64)
-                                        fillMode: Image.PreserveAspectCrop
-                                        asynchronous: true
-                                        smooth: true
+                                    visible: marqueeBand.bandDragging
+                                    x: Math.min(marqueeBand.dragStart.x, marqueeBand.dragEnd.x)
+                                    y: Math.min(marqueeBand.dragStart.y, marqueeBand.dragEnd.y)
+                                    width: Math.abs(marqueeBand.dragEnd.x - marqueeBand.dragStart.x)
+                                    height: Math.abs(marqueeBand.dragEnd.y - marqueeBand.dragStart.y)
+                                    radius: 3
+                                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
+                                    border.width: 1
+                                    border.color: Theme.accent
+                                }
+                            }
+
+                            delegate: Item {
+                                id: fileRow
+                                required property int index
+                                required property var modelData
+                                readonly property bool isSelected: root.selectedPaths.indexOf(modelData.rel_path) >= 0
+                                readonly property bool isFocused: root.focusedIndex === index
+                                readonly property bool pointerHovered: rowHover.hovered && !root.keyboardMode
+                                readonly property bool showCursorRing: isFocused && !isSelected && root.keyboardMode
+                                readonly property bool itemPending: Daemon.pendingPaths.indexOf(modelData.rel_path) >= 0
+                                readonly property bool syncInFlight: !!Daemon.progress.active || (Daemon.syncHealth.state || "") === "syncing"
+                                readonly property bool isImage: !modelData.is_dir && root.isImageExt(modelData.ext)
+                                readonly property string locSubpath: (!root.filterMode && Daemon.searchQuery.length > 0) ? root.entryLocationSubpath(modelData) : ""
+
+                                width: fileList.width
+                                height: 34
+
+                                HoverHandler { id: rowHover }
+
+                                // Single clean full-row highlight ("show each state once")
+                                Rectangle {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: Math.max(6, root.pageMargin - 10)
+                                    anchors.rightMargin: Math.max(6, root.pageMargin - 10)
+                                    radius: Math.min(6, Math.max(4, Theme.radius))
+                                    border.width: fileRow.showCursorRing ? 1 : 0
+                                    border.color: Theme.accent
+                                    color: fileRow.isSelected
+                                           ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.17)
+                                           : (fileRow.pointerHovered
+                                              ? Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.055)
+                                              : (fileRow.itemPending
+                                                 ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.05)
+                                                 : "transparent"))
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: function(mouse) {
+                                        vaultKeyScope.forceActiveFocus();
+                                        root.keyboardMode = false;
+                                        if (mouse.button === Qt.RightButton) {
+                                            if (!fileRow.isSelected) {
+                                                root.selectSingleIndex(fileRow.index);
+                                            }
+                                            const pt = mapToItem(root.contentItem, mouse.x, mouse.y);
+                                            fileContextMenu.openAtPoint(fileRow.modelData, pt.x, pt.y);
+                                            return;
+                                        }
+                                        root.handleItemClick(fileRow.index, fileRow.modelData, mouse.modifiers);
                                     }
-                                    Text {
-                                        visible: !fileRow.isImage
-                                        anchors.centerIn: parent
-                                        text: root.fileIconGlyph(modelData.is_dir, modelData.ext)
-                                        color: root.fileIconColor(modelData.is_dir, modelData.ext)
-                                        font.pixelSize: 14
+                                    onDoubleClicked: function(mouse) {
+                                        if (mouse.button === Qt.LeftButton) {
+                                            root.openItemDefault(fileRow.modelData);
+                                        }
                                     }
                                 }
 
-                                // Full-width Name + subtle pending-sync amber indicator (zero premature truncation!)
                                 RowLayout {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 80
-                                    spacing: 8
-                                    Text {
-                                        id: rowNameText
-                                        text: modelData.name
-                                        color: Theme.foreground
-                                        font.pixelSize: 14
-                                        font.weight: modelData.is_dir ? Font.Medium : Font.Normal
-                                        elide: Text.ElideMiddle
-                                        Layout.fillWidth: true
-                                        Layout.minimumWidth: 0
+                                    anchors.fill: parent
+                                    anchors.leftMargin: root.pageMargin + 2
+                                    anchors.rightMargin: root.pageMargin + 2
+                                    spacing: 12
+
+                                    // 20x20 local image thumbnail OR crisp monochrome 16px vector Glyph
+                                    Item {
+                                        Layout.preferredWidth: 20
+                                        Layout.preferredHeight: 20
+                                        Rectangle {
+                                            visible: fileRow.isImage
+                                            anchors.fill: parent
+                                            radius: Math.min(4, Math.max(2, Theme.radius))
+                                            clip: true
+                                            color: Theme.surfaceAlt
+                                            Image {
+                                                anchors.fill: parent
+                                                source: fileRow.isImage ? Daemon.driveItemUrl(modelData.rel_path) : ""
+                                                sourceSize: Qt.size(48, 48)
+                                                fillMode: Image.PreserveAspectCrop
+                                                asynchronous: true
+                                                smooth: true
+                                            }
+                                        }
+                                        Glyph {
+                                            visible: !fileRow.isImage
+                                            anchors.centerIn: parent
+                                            name: root.glyphForEntry(modelData.is_dir, modelData.ext)
+                                            size: 16
+                                            color: modelData.is_dir ? Theme.accent : Theme.muted
+                                        }
                                     }
-                                    Rectangle {
-                                        id: rowPendingDot
-                                        visible: fileRow.itemPending
-                                        Layout.preferredWidth: 6
-                                        Layout.preferredHeight: 6
-                                        implicitWidth: 6
-                                        implicitHeight: 6
-                                        radius: 3
-                                        color: root.amberColor
-                                        SequentialAnimation on opacity {
-                                            running: fileRow.itemPending && fileRow.syncInFlight
-                                            loops: Animation.Infinite
-                                            NumberAnimation { from: 1.0; to: 0.28; duration: 600; easing.type: Easing.InOutSine }
-                                            NumberAnimation { from: 0.28; to: 1.0; duration: 600; easing.type: Easing.InOutSine }
-                                            onRunningChanged: if (!running) rowPendingDot.opacity = 1.0
+
+                                    // Full-width filename + optional search subfolder + subtle pending sync dot
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 80
+                                        spacing: 8
+
+                                        Text {
+                                            id: rowNameText
+                                            text: modelData.name
+                                            color: fileRow.isSelected ? Theme.accent : Theme.foreground
+                                            font.pixelSize: 13
+                                            font.weight: modelData.is_dir ? Font.Medium : Font.Normal
+                                            elide: Text.ElideMiddle
+                                            Layout.fillWidth: fileRow.locSubpath.length === 0
+                                            Layout.maximumWidth: fileRow.locSubpath.length > 0 ? Math.max(140, parent.width * 0.62) : 10000
+                                            Layout.minimumWidth: 0
+                                        }
+
+                                        Text {
+                                            visible: fileRow.locSubpath.length > 0
+                                            text: fileRow.locSubpath
+                                            color: Theme.muted
+                                            font.pixelSize: 11
+                                            opacity: 0.72
+                                            elide: Text.ElideMiddle
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 40
+                                        }
+
+                                        Rectangle {
+                                            id: rowPendingDot
+                                            visible: fileRow.itemPending
+                                            Layout.preferredWidth: 6
+                                            Layout.preferredHeight: 6
+                                            radius: 3
+                                            color: root.amberColor
+                                            SequentialAnimation on opacity {
+                                                running: fileRow.itemPending && fileRow.syncInFlight
+                                                loops: Animation.Infinite
+                                                NumberAnimation { from: 1.0; to: 0.28; duration: 600; easing.type: Easing.InOutSine }
+                                                NumberAnimation { from: 0.28; to: 1.0; duration: 600; easing.type: Easing.InOutSine }
+                                                onRunningChanged: if (!running) rowPendingDot.opacity = 1.0
+                                            }
+                                            MouseArea {
+                                                id: rowPendingArea
+                                                anchors.fill: parent
+                                                anchors.margins: -5
+                                                hoverEnabled: true
+                                                acceptedButtons: Qt.NoButton
+                                            }
+                                            ToolTip.visible: rowPendingArea.containsMouse
+                                            ToolTip.text: fileRow.syncInFlight ? "Syncing to paired devices…" : "Waiting to sync to paired devices"
+                                        }
+                                    }
+
+                                    // Right-aligned Count (for folders) / Byte Size (for files) — recursive size on hover!
+                                    Item {
+                                        Layout.preferredWidth: 92
+                                        Layout.fillHeight: true
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            anchors.right: parent.right
+                                            width: parent.width
+                                            horizontalAlignment: Text.AlignRight
+                                            text: root.formatRowMetaSize(modelData)
+                                            color: Theme.muted
+                                            font.pixelSize: 12
+                                            elide: Text.ElideRight
                                         }
                                         MouseArea {
-                                            id: rowPendingArea
+                                            id: sizeHoverArea
                                             anchors.fill: parent
-                                            anchors.margins: -5
                                             hoverEnabled: true
                                             acceptedButtons: Qt.NoButton
                                         }
-                                        ToolTip.visible: rowPendingArea.containsMouse
-                                        ToolTip.text: fileRow.syncInFlight ? "Syncing to paired devices…" : "Waiting to sync to paired devices"
+                                        ToolTip.visible: modelData.is_dir && sizeHoverArea.containsMouse
+                                        ToolTip.delay: 200
+                                        ToolTip.text: root.formatFolderTooltip(modelData)
                                     }
-                                }
 
-                                // Modified Date
-                                Text {
-                                    visible: !mainStack.hideModifiedCol
-                                    text: Daemon.formatDate(modelData.mtime_ms)
-                                    color: Theme.muted
-                                    font.pixelSize: 13
-                                    Layout.preferredWidth: 130
-                                }
-
-                                // Size (full recursive byte size for folders & byte size for files)
-                                Item {
-                                    Layout.preferredWidth: mainStack.hideModifiedCol ? 78 : 96
-                                    Layout.fillHeight: true
+                                    // Modified Date
                                     Text {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: parent.width
-                                        text: root.formatEntrySize(modelData)
+                                        visible: !mainStack.hideModifiedCol
+                                        Layout.preferredWidth: 106
+                                        Layout.leftMargin: 8
+                                        text: Daemon.formatDate(modelData.mtime_ms)
                                         color: Theme.muted
-                                        font.pixelSize: 13
+                                        font.pixelSize: 12
                                         elide: Text.ElideRight
                                     }
-                                    MouseArea {
-                                        id: sizeHoverArea
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        acceptedButtons: Qt.NoButton
-                                    }
-                                    ToolTip.visible: modelData.is_dir && sizeHoverArea.containsMouse
-                                    ToolTip.delay: 200
-                                    ToolTip.text: root.formatFolderTooltip(modelData)
                                 }
 
-                                // Hover-only row actions: Rename, Move, Open Externally (files only), Delete
-                                RowLayout {
-                                    Layout.preferredWidth: 136
-                                    spacing: 2
-                                    opacity: fileRow.rowHovered ? 1.0 : 0.0
-                                    Behavior on opacity { NumberAnimation { duration: 110 } }
-
-                                    ActionBtn {
-                                        id: renameBtn
-                                        subtle: true
-                                        text: "✎"
-                                        implicitWidth: 32
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: "Rename (F2)"
-                                        onClicked: root.startRename(modelData)
-                                    }
-                                    ActionBtn {
-                                        id: moveBtn
-                                        subtle: true
-                                        text: "↳"
-                                        implicitWidth: 32
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: "Move to folder…"
-                                        onClicked: root.startMove(modelData)
-                                    }
-                                    Item {
-                                        visible: !!modelData.is_dir
-                                        implicitWidth: 32
-                                        implicitHeight: 32
-                                    }
-                                    ActionBtn {
-                                        id: openBtn
-                                        visible: !modelData.is_dir
-                                        subtle: true
-                                        text: "↗"
-                                        implicitWidth: 32
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: "Open externally"
-                                        onClicked: Daemon.openDriveItem(modelData.rel_path)
-                                    }
-                                    ActionBtn {
-                                        id: delBtn
-                                        subtle: true
-                                        danger: true
-                                        text: "×"
-                                        implicitWidth: 32
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: "Move to Trash (Del)"
-                                        onClicked: root.startDelete(modelData)
-                                    }
-                                }
+                                ToolTip.visible: rowNameText.truncated && fileRow.pointerHovered && !sizeHoverArea.containsMouse
+                                ToolTip.delay: 420
+                                ToolTip.text: modelData.name
                             }
+                        }
 
-                            ToolTip.visible: rowNameText.truncated && fileRow.rowHovered && !renameBtn.hovered && !moveBtn.hovered && !delBtn.hovered && !(openBtn.visible && openBtn.hovered) && !sizeHoverArea.containsMouse
-                            ToolTip.delay: 420
-                            ToolTip.text: modelData.name
+                        // Folio-style floating sort confirmation pill (when cycling sort via Ctrl+S)
+                        Rectangle {
+                            id: sortSaidBanner
+                            property string message: ""
+                            function say(msg) {
+                                message = msg;
+                                sortFadeAnim.stop();
+                                opacity = 1.0;
+                                sortHideTimer.restart();
+                            }
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            anchors.bottom: parent.bottom
+                            anchors.bottomMargin: 14
+                            z: 10
+                            radius: Math.min(16, Math.max(6, Theme.radius))
+                            color: Theme.surfaceAlt
+                            border.width: 1
+                            border.color: Theme.border
+                            implicitWidth: sortSaidLbl.implicitWidth + 24
+                            implicitHeight: 30
+                            opacity: 0.0
+                            visible: opacity > 0.0
+                            Text {
+                                id: sortSaidLbl
+                                anchors.centerIn: parent
+                                text: sortSaidBanner.message
+                                color: Theme.foreground
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                            }
+                            Timer { id: sortHideTimer; interval: 1200; onTriggered: sortFadeAnim.start() }
+                            NumberAnimation on opacity { id: sortFadeAnim; to: 0.0; duration: 220 }
+                        }
+
+                        // Subtle drag-and-drop highlight overlay
+                        Rectangle {
+                            visible: dropArea.containsDrag
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            radius: Math.max(8, Theme.radius)
+                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.12)
+                            border.width: 2
+                            border.color: Theme.accent
+                            Text {
+                                anchors.centerIn: parent
+                                text: "Drop to add to " + (Daemon.currentPath.length ? Daemon.currentPath : "Vault")
+                                color: Theme.accent
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                            }
                         }
                     }
 
-                    // Subtle drag-and-drop highlight overlay
+                    // Quiet 28px Bottom Status Bar (recursive folder size for selected item + ? Shortcuts)
                     Rectangle {
-                        visible: dropArea.containsDrag
-                        anchors.fill: parent
-                        anchors.margins: 16
-                        radius: 14
-                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.12)
-                        border.width: 2
-                        border.color: Theme.accent
-                        Text {
-                            anchors.centerIn: parent
-                            text: "Drop to add to " + (Daemon.currentPath.length ? Daemon.currentPath : "My Files")
-                            color: Theme.accent
-                            font.pixelSize: 16
-                            font.weight: Font.DemiBold
+                        Layout.fillWidth: true
+                        height: 28
+                        color: Theme.background
+                        Rectangle {
+                            anchors.top: parent.top
+                            width: parent.width
+                            height: 1
+                            color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.08)
+                        }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: root.pageMargin
+                            anchors.rightMargin: root.pageMargin
+                            spacing: 12
+
+                            Text {
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                color: Theme.muted
+                                font.pixelSize: 11
+                                text: {
+                                    const sel = root.selectedEntries();
+                                    if (sel.length === 1) {
+                                        const it = sel[0];
+                                        if (it.is_dir) {
+                                            return it.name + "  ·  " + root.formatFolderTooltip(it);
+                                        }
+                                        return it.name + "  ·  " + Daemon.formatBytes(it.size);
+                                    }
+                                    if (sel.length > 1) {
+                                        return sel.length + " items selected  ·  " + Daemon.formatBytes(root.selectedTotalBytes);
+                                    }
+                                    const cnt = root.sortedFileEntries.length;
+                                    const base = cnt + (cnt === 1 ? " item" : " items");
+                                    return root.visibleTotalBytes > 0
+                                           ? (base + "  ·  " + Daemon.formatBytes(root.visibleTotalBytes))
+                                           : base;
+                                }
+                            }
+
+                            Item {
+                                Layout.preferredWidth: helpHintRow.implicitWidth + 8
+                                Layout.preferredHeight: 22
+                                Row {
+                                    id: helpHintRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    opacity: helpHintMa.containsMouse ? 1.0 : 0.70
+                                    Glyph {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        name: "keyboard"
+                                        size: 13
+                                        color: helpHintMa.containsMouse ? Theme.accent : Theme.muted
+                                    }
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "? Shortcuts"
+                                        color: helpHintMa.containsMouse ? Theme.foreground : Theme.muted
+                                        font.pixelSize: 11
+                                    }
+                                }
+                                MouseArea {
+                                    id: helpHintMa
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.showHelpOverlay = true
+                                }
+                            }
                         }
                     }
                 }
@@ -2507,10 +2955,11 @@ ApplicationWindow {
                         anchors.centerIn: parent
                         width: Math.min(360, parent.width - 48)
                         spacing: 8
-                        TrashGlyph {
-                            iconSize: 34
-                            glyphColor: Theme.muted
-                            opacity: 0.52
+                        Glyph {
+                            name: "trash"
+                            size: 34
+                            color: Theme.muted
+                            opacity: 0.50
                             Layout.alignment: Qt.AlignHCenter
                             Layout.preferredWidth: 34
                             Layout.preferredHeight: 34
@@ -2582,6 +3031,296 @@ ApplicationWindow {
                                     onClicked: Daemon.restoreTrash(modelData.folder_id, modelData.trash_id)
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    } // end settled wrapper
+
+    // === FOLIO-STYLE RIGHT-CLICK & ALT+ENTER CONTEXT MENU ===
+    Popup {
+        id: fileContextMenu
+        padding: 5
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        z: 72
+
+        property var targetItem: null
+        readonly property bool hasItem: targetItem !== null
+        readonly property bool multiSelected: hasItem && root.selectedPaths.length > 1 && root.selectedPaths.indexOf(targetItem.rel_path) >= 0
+
+        function openAtPoint(item, px, py) {
+            targetItem = item;
+            const mw = 232;
+            const mh = item ? 260 : 180;
+            x = Math.max(8, Math.min(root.width - mw - 8, px));
+            y = Math.max(8, Math.min(root.height - mh - 8, py));
+            open();
+        }
+
+        function openNearSelection(item) {
+            targetItem = item;
+            x = Math.round(root.width * 0.42);
+            y = Math.round(root.height * 0.34);
+            open();
+        }
+
+        background: Rectangle {
+            radius: Math.max(8, Theme.radius)
+            color: Theme.surface
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        component CtxRow: Rectangle {
+            id: ctxRow
+            property string glyphName: ""
+            property string label: ""
+            property string shortcutText: ""
+            property bool dangerItem: false
+            signal triggered()
+
+            Layout.fillWidth: true
+            Layout.preferredHeight: 30
+            implicitWidth: 220
+            radius: Math.min(6, Math.max(4, Theme.radius))
+            color: ctxMa.containsMouse
+                   ? (ctxRow.dangerItem
+                      ? Qt.rgba(Theme.danger.r, Theme.danger.g, Theme.danger.b, 0.16)
+                      : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14))
+                   : "transparent"
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                spacing: 9
+                Glyph {
+                    visible: ctxRow.glyphName.length > 0
+                    name: ctxRow.glyphName
+                    size: 14
+                    color: ctxRow.dangerItem ? Theme.danger : (ctxMa.containsMouse ? Theme.accent : Theme.muted)
+                }
+                Text {
+                    text: ctxRow.label
+                    color: ctxRow.dangerItem ? Theme.danger : Theme.foreground
+                    font.pixelSize: 13
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+                Text {
+                    visible: ctxRow.shortcutText.length > 0
+                    text: ctxRow.shortcutText
+                    color: Theme.muted
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    opacity: 0.78
+                }
+            }
+            MouseArea {
+                id: ctxMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    fileContextMenu.close();
+                    ctxRow.triggered();
+                }
+            }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 2
+
+            // Item actions
+            CtxRow {
+                visible: fileContextMenu.hasItem && !fileContextMenu.multiSelected
+                glyphName: (fileContextMenu.targetItem && fileContextMenu.targetItem.is_dir) ? "folder" : "open"
+                label: (fileContextMenu.targetItem && fileContextMenu.targetItem.is_dir) ? "Open folder" : "Open"
+                shortcutText: "⏎"
+                onTriggered: root.openItemDefault(fileContextMenu.targetItem)
+            }
+            CtxRow {
+                visible: fileContextMenu.hasItem && !fileContextMenu.multiSelected && fileContextMenu.targetItem && !fileContextMenu.targetItem.is_dir
+                glyphName: "preview"
+                label: "Quick Look"
+                shortcutText: "Space"
+                onTriggered: root.openQuickLook(fileContextMenu.targetItem)
+            }
+            Rectangle {
+                visible: fileContextMenu.hasItem && !fileContextMenu.multiSelected
+                Layout.fillWidth: true
+                Layout.topMargin: 2
+                Layout.bottomMargin: 2
+                height: 1
+                color: Theme.border
+                opacity: 0.65
+            }
+            CtxRow {
+                visible: fileContextMenu.hasItem && !fileContextMenu.multiSelected
+                glyphName: "rename"
+                label: "Rename"
+                shortcutText: "F2"
+                onTriggered: root.startRename(fileContextMenu.targetItem)
+            }
+            CtxRow {
+                visible: fileContextMenu.hasItem
+                glyphName: "move"
+                label: fileContextMenu.multiSelected ? ("Move " + root.selectedPaths.length + " items…") : "Move to folder…"
+                onTriggered: fileContextMenu.multiSelected ? root.startMoveSelected() : root.startMove(fileContextMenu.targetItem)
+            }
+            CtxRow {
+                visible: fileContextMenu.hasItem && !fileContextMenu.multiSelected
+                glyphName: "copy"
+                label: "Copy path"
+                shortcutText: "Ctrl+Shift+C"
+                onTriggered: {
+                    const abs = Daemon.driveItemAbsPath(fileContextMenu.targetItem.rel_path);
+                    if (abs) Daemon.copyText(abs);
+                }
+            }
+            Rectangle {
+                visible: fileContextMenu.hasItem
+                Layout.fillWidth: true
+                Layout.topMargin: 2
+                Layout.bottomMargin: 2
+                height: 1
+                color: Theme.border
+                opacity: 0.65
+            }
+            CtxRow {
+                visible: fileContextMenu.hasItem
+                glyphName: "trash"
+                label: fileContextMenu.multiSelected ? ("Move " + root.selectedPaths.length + " items to Trash") : "Move to Trash"
+                shortcutText: "Del"
+                dangerItem: true
+                onTriggered: fileContextMenu.multiSelected ? root.startDeleteSelected() : root.startDelete(fileContextMenu.targetItem)
+            }
+
+            // Empty-space Vault actions
+            CtxRow {
+                visible: !fileContextMenu.hasItem
+                glyphName: "folder-plus"
+                label: "New folder"
+                shortcutText: "Ctrl+Shift+N"
+                onTriggered: {
+                    root.showNewFolderBar = true;
+                    inlineFolderName.text = "";
+                    inlineFolderName.forceActiveFocus();
+                }
+            }
+            CtxRow {
+                visible: !fileContextMenu.hasItem
+                glyphName: "folder"
+                label: "Include folder…"
+                onTriggered: root.openFolderPicker()
+            }
+            CtxRow {
+                visible: !fileContextMenu.hasItem
+                glyphName: "upload"
+                label: "Include files…"
+                onTriggered: Daemon.pickAndImportFiles()
+            }
+            Rectangle {
+                visible: !fileContextMenu.hasItem
+                Layout.fillWidth: true
+                Layout.topMargin: 2
+                Layout.bottomMargin: 2
+                height: 1
+                color: Theme.border
+                opacity: 0.65
+            }
+            CtxRow {
+                visible: !fileContextMenu.hasItem
+                glyphName: "refresh"
+                label: "Sync now"
+                shortcutText: "F5"
+                onTriggered: {
+                    Daemon.refreshFiles();
+                    if (Daemon.trustedPeers.length > 0) Daemon.syncNow();
+                }
+            }
+            CtxRow {
+                visible: !fileContextMenu.hasItem
+                glyphName: "open"
+                label: "Open ~/Valise"
+                onTriggered: Daemon.openVaultFolder()
+            }
+        }
+    }
+
+    // === COMPACT SORT ORDER POPUP ===
+    Popup {
+        id: sortPopup
+        padding: 5
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        z: 72
+
+        function openBelow(btn) {
+            const pt = btn.mapToItem(root.contentItem, 0, btn.height + 6);
+            x = Math.max(12, Math.min(root.width - 178, pt.x - 134));
+            y = Math.max(12, Math.min(root.height - 120, pt.y));
+            open();
+        }
+
+        background: Rectangle {
+            radius: Math.max(8, Theme.radius)
+            color: Theme.surface
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 2
+            Repeater {
+                model: [
+                    { key: "name", label: "Name" },
+                    { key: "modified", label: "Modified" },
+                    { key: "size", label: "Size" }
+                ]
+                delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool active: root.sortField === modelData.key
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 30
+                    implicitWidth: 162
+                    radius: Math.min(6, Math.max(4, Theme.radius))
+                    color: active
+                           ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
+                           : (sortRowMa.containsMouse ? Theme.surfaceAlt : "transparent")
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 8
+                        Text {
+                            text: modelData.label
+                            color: active ? Theme.accent : Theme.foreground
+                            font.pixelSize: 13
+                            font.weight: active ? Font.DemiBold : Font.Normal
+                            Layout.fillWidth: true
+                        }
+                        Text {
+                            visible: active
+                            text: root.sortAsc ? "↑" : "↓"
+                            color: Theme.accent
+                            font.pixelSize: 12
+                            font.weight: Font.Bold
+                        }
+                    }
+                    MouseArea {
+                        id: sortRowMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.toggleSort(modelData.key);
+                            sortPopup.close();
                         }
                     }
                 }
@@ -2936,53 +3675,25 @@ ApplicationWindow {
         }
     }
 
-    // === IN-APP OBSIDIAN IMAGE LIGHTBOX ===
-    Rectangle {
-        id: imageLightbox
-        visible: root.previewImageRel.length > 0
-        anchors.fill: parent
-        color: Qt.rgba(0.03, 0.03, 0.04, 0.96)
-        focus: visible
-        z: 50
-        Keys.onEscapePressed: root.previewImageRel = ""
-
-        MouseArea {
-            anchors.fill: parent
-            onClicked: root.previewImageRel = ""
+    // === INSTANT QUICK LOOK PREVIEW OVERLAY (Space: images, text/Markdown/code, PDFs) ===
+    QuickLookOverlay {
+        fileEntries: root.quickLookFiles
+        fileIndex: root.quickLookIndex
+        onClosed: {
+            root.quickLookIndex = -1;
+            vaultKeyScope.forceActiveFocus();
         }
+        onOpenRequested: function(relPath) {
+            Daemon.openDriveItem(relPath);
+        }
+    }
 
-        ColumnLayout {
-            anchors.fill: parent
-            anchors.margins: 22
-            spacing: 14
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 12
-                ActionBtn { text: "← Back"; onClicked: root.previewImageRel = "" }
-                Text {
-                    text: root.previewImageName
-                    color: Theme.foreground
-                    font.pixelSize: 15
-                    font.weight: Font.Medium
-                    elide: Text.ElideMiddle
-                    Layout.fillWidth: true
-                }
-                ActionBtn { text: "Open externally"; onClicked: Daemon.openDriveItem(root.previewImageRel) }
-            }
-
-            Item {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                Image {
-                    anchors.fill: parent
-                    source: Daemon.driveItemUrl(root.previewImageRel)
-                    fillMode: Image.PreserveAspectFit
-                    asynchronous: true
-                    smooth: true
-                    cache: false
-                }
-            }
+    // === FOLIO-STYLE KEYBOARD SHORTCUTS OVERLAY (?) ===
+    HelpOverlay {
+        visible: root.showHelpOverlay
+        onDismissed: {
+            root.showHelpOverlay = false;
+            vaultKeyScope.forceActiveFocus();
         }
     }
 
@@ -3165,9 +3876,9 @@ ApplicationWindow {
                             anchors.leftMargin: 10
                             anchors.rightMargin: 10
                             spacing: 10
-                            Text { text: "▣"; color: Theme.accent; font.pixelSize: 14 }
+                            Glyph { name: "folder"; size: 15; color: Theme.accent }
                             Text {
-                                text: modelData.length === 0 ? "My Files (Root)" : modelData.replace(/\//g, " / ")
+                                text: modelData.length === 0 ? "Vault (Root)" : modelData.replace(/\//g, " / ")
                                 color: Theme.foreground
                                 font.pixelSize: 13
                                 elide: Text.ElideMiddle
@@ -3512,10 +4223,10 @@ ApplicationWindow {
                                     anchors.leftMargin: 10
                                     anchors.rightMargin: 8
                                     spacing: 7
-                                    Text {
-                                        text: "▣"
+                                    Glyph {
+                                        name: "folder"
+                                        size: 14
                                         color: activePlace ? Theme.accent : Theme.muted
-                                        font.pixelSize: 12
                                     }
                                     Text {
                                         text: modelData.label
@@ -3571,11 +4282,10 @@ ApplicationWindow {
                                     anchors.rightMargin: 8
                                     spacing: 9
 
-                                    Text {
-                                        text: isSel ? "✓" : "▣"
+                                    Glyph {
+                                        name: isSel ? "check" : "folder"
+                                        size: 14
                                         color: Theme.accent
-                                        font.pixelSize: 13
-                                        font.weight: isSel ? Font.Bold : Font.Normal
                                     }
 
                                     Text {

@@ -29,6 +29,9 @@ qt_add_qml_module(valise-desktop
     VERSION 1.0
     QML_FILES
         qml/Main.qml
+        qml/Glyph.qml
+        qml/HelpOverlay.qml
+        qml/QuickLookOverlay.qml
     RESOURCES
         qml/valise-logo.svg
 )

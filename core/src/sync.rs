@@ -1616,8 +1616,8 @@ mod tests {
         let id_b = DeviceIdentity::load_or_generate(&d_b.path().join("id.key")).unwrap();
         let db_a = StateDb::open(&d_a.path().join("state.db")).unwrap();
         let db_b = StateDb::open(&d_b.path().join("state.db")).unwrap();
-        db_a.upsert_folder("vault", "My Files", v_a.to_str().unwrap(), true, "send_receive").unwrap();
-        db_b.upsert_folder("vault", "My Files", v_b.to_str().unwrap(), true, "send_receive").unwrap();
+        db_a.upsert_folder("vault", "Vault", v_a.to_str().unwrap(), true, "send_receive").unwrap();
+        db_b.upsert_folder("vault", "Vault", v_b.to_str().unwrap(), true, "send_receive").unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1680,9 +1680,9 @@ mod tests {
         let id_b = DeviceIdentity::load_or_generate(&d_b.path().join("id.key")).unwrap();
         let db_a = StateDb::open(&d_a.path().join("state.db")).unwrap();
         let db_b = StateDb::open(&d_b.path().join("state.db")).unwrap();
-        db_a.upsert_folder("vault", "My Files", v_a.to_str().unwrap(), true, "send_receive")
+        db_a.upsert_folder("vault", "Vault", v_a.to_str().unwrap(), true, "send_receive")
             .unwrap();
-        db_b.upsert_folder("vault", "My Files", v_b.to_str().unwrap(), true, "send_receive")
+        db_b.upsert_folder("vault", "Vault", v_b.to_str().unwrap(), true, "send_receive")
             .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

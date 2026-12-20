@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
@@ -16,6 +17,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUrlQuery>
+#include <QUuid>
 
 DaemonClient::DaemonClient(const QString &apiBase, QObject *parent)
     : QObject(parent), m_apiBase(apiBase) {
@@ -51,6 +53,10 @@ DaemonClient::DaemonClient(const QString &apiBase, QObject *parent)
 
     refresh();
     refreshFiles();
+}
+
+DaemonClient::~DaemonClient() {
+    clearPdfPreview();
 }
 
 void DaemonClient::setToast(const QString &msg) {
@@ -260,7 +266,20 @@ void DaemonClient::refreshFiles() {
 }
 
 void DaemonClient::browsePath(const QString &relPath) {
-    m_currentPath = relPath;
+    QString clean = relPath;
+    while (clean.startsWith(QLatin1Char('/'))) clean.remove(0, 1);
+    while (clean.endsWith(QLatin1Char('/'))) clean.chop(1);
+    if (clean != m_currentPath) {
+        if (m_historyIdx >= 0 && m_historyIdx + 1 < m_history.size()) {
+            m_history = m_history.mid(0, m_historyIdx + 1);
+        }
+        m_history.append(clean);
+        if (m_history.size() > 64) {
+            m_history.removeFirst();
+        }
+        m_historyIdx = m_history.size() - 1;
+    }
+    m_currentPath = clean;
     m_searchQuery.clear();
     emit filesChanged();
     refreshFiles();
@@ -269,7 +288,24 @@ void DaemonClient::browsePath(const QString &relPath) {
 void DaemonClient::navigateUp() {
     if (m_currentPath.isEmpty()) return;
     const int idx = m_currentPath.lastIndexOf('/');
-    m_currentPath = (idx > 0) ? m_currentPath.left(idx) : QString();
+    const QString parent = (idx > 0) ? m_currentPath.left(idx) : QString();
+    browsePath(parent);
+}
+
+void DaemonClient::goBack() {
+    if (!canGoBack()) return;
+    m_historyIdx--;
+    m_currentPath = m_history.at(m_historyIdx);
+    m_searchQuery.clear();
+    emit filesChanged();
+    refreshFiles();
+}
+
+void DaemonClient::goForward() {
+    if (!canGoForward()) return;
+    m_historyIdx++;
+    m_currentPath = m_history.at(m_historyIdx);
+    m_searchQuery.clear();
     emit filesChanged();
     refreshFiles();
 }
@@ -460,7 +496,7 @@ void DaemonClient::renameFile(const QString &relPath, const QString &newName) {
 }
 
 void DaemonClient::moveFile(const QString &relPath, const QString &targetDir) {
-    const QString destLabel = targetDir.isEmpty() ? QStringLiteral("My Files") : targetDir.section(QLatin1Char('/'), -1);
+    const QString destLabel = targetDir.isEmpty() ? QStringLiteral("Vault") : targetDir.section(QLatin1Char('/'), -1);
     postJson(QStringLiteral("/api/files/move"),
              {{QStringLiteral("rel_path"), relPath},
               {QStringLiteral("target_dir"), targetDir}},
@@ -474,7 +510,7 @@ void DaemonClient::moveFiles(const QStringList &relPaths, const QString &targetD
         moveFile(relPaths.first(), targetDir);
         return;
     }
-    const QString destLabel = targetDir.isEmpty() ? QStringLiteral("My Files") : targetDir.section(QLatin1Char('/'), -1);
+    const QString destLabel = targetDir.isEmpty() ? QStringLiteral("Vault") : targetDir.section(QLatin1Char('/'), -1);
     postJson(QStringLiteral("/api/files/move-batch"),
              {{QStringLiteral("rel_paths"), relPaths},
               {QStringLiteral("target_dir"), targetDir}},
@@ -514,6 +550,97 @@ void DaemonClient::openVaultFolder() {
 QString DaemonClient::driveItemUrl(const QString &relPath) const {
     if (m_vaultRoot.isEmpty() || relPath.isEmpty()) return QString();
     return QUrl::fromLocalFile(QDir(m_vaultRoot).filePath(relPath)).toString();
+}
+
+QString DaemonClient::driveItemAbsPath(const QString &relPath) const {
+    if (m_vaultRoot.isEmpty()) return QString();
+    if (relPath.isEmpty()) return m_vaultRoot;
+    return QDir(m_vaultRoot).filePath(relPath);
+}
+
+QVariantMap DaemonClient::readTextPreview(const QString &relPath, int maxBytes) const {
+    QVariantMap out;
+    out.insert(QStringLiteral("ok"), false);
+    if (m_vaultRoot.isEmpty() || relPath.isEmpty()) return out;
+    const QString absPath = QDir(m_vaultRoot).filePath(relPath);
+    QFile f(absPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        out.insert(QStringLiteral("error"), QStringLiteral("Unable to read file"));
+        return out;
+    }
+    const qint64 limit = qBound(qint64(1024), static_cast<qint64>(maxBytes), qint64(512 * 1024));
+    const QByteArray raw = f.read(limit + 1);
+    const bool truncated = raw.size() > limit;
+    const QByteArray slice = truncated ? raw.left(limit) : raw;
+    if (slice.contains('\0')) {
+        out.insert(QStringLiteral("error"), QStringLiteral("Binary file"));
+        return out;
+    }
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("text"), QString::fromUtf8(slice));
+    out.insert(QStringLiteral("truncated"), truncated);
+    return out;
+}
+
+void DaemonClient::clearPdfPreview() {
+    m_pdfActiveRel.clear();
+    if (!m_pdfTempDir.isEmpty()) {
+        QDir(m_pdfTempDir).removeRecursively();
+        m_pdfTempDir.clear();
+    }
+}
+
+void DaemonClient::requestPdfPreview(const QString &relPath, int maxPages) {
+    clearPdfPreview();
+    if (m_vaultRoot.isEmpty() || relPath.isEmpty()) return;
+    const QString absPath = QDir(m_vaultRoot).filePath(relPath);
+    if (!QFileInfo::exists(absPath)) {
+        emit pdfPreviewReady(relPath, {}, QStringLiteral("File not found"));
+        return;
+    }
+    const QString tmpBase = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    const QString dirPath = QDir(tmpBase).filePath(
+        QStringLiteral("valise-pdf-") + QUuid::createUuid().toString(QUuid::Id128));
+    if (!QDir().mkpath(dirPath)) {
+        emit pdfPreviewReady(relPath, {}, QStringLiteral("Could not create preview cache"));
+        return;
+    }
+    m_pdfTempDir = dirPath;
+    m_pdfActiveRel = relPath;
+
+    auto *proc = new QProcess(this);
+    const QString prefix = QDir(dirPath).filePath(QStringLiteral("page"));
+    const int capped = qBound(1, maxPages, 12);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, relPath, dirPath](int exitCode, QProcess::ExitStatus exitStatus) {
+                proc->deleteLater();
+                if (m_pdfActiveRel != relPath || m_pdfTempDir != dirPath) {
+                    QDir(dirPath).removeRecursively();
+                    return;
+                }
+                if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+                    emit pdfPreviewReady(relPath, {}, QStringLiteral("PDF preview unavailable — press Enter to open"));
+                    return;
+                }
+                QDir d(dirPath);
+                const QStringList files = d.entryList({QStringLiteral("page-*.png")}, QDir::Files, QDir::Name);
+                QStringList urls;
+                urls.reserve(files.size());
+                for (const QString &fn : files) {
+                    urls.append(QUrl::fromLocalFile(d.filePath(fn)).toString());
+                }
+                emit pdfPreviewReady(relPath, urls, urls.isEmpty() ? QStringLiteral("No pages rendered") : QString());
+            });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc, relPath, dirPath](QProcess::ProcessError) {
+        proc->deleteLater();
+        if (m_pdfActiveRel == relPath && m_pdfTempDir == dirPath) {
+            emit pdfPreviewReady(relPath, {}, QStringLiteral("Install poppler (pdftoppm) for inline PDF preview"));
+        }
+    });
+    proc->start(QStringLiteral("pdftoppm"),
+                {QStringLiteral("-png"), QStringLiteral("-r"), QStringLiteral("136"),
+                 QStringLiteral("-f"), QStringLiteral("1"), QStringLiteral("-l"), QString::number(capped),
+                 absPath, prefix});
 }
 
 void DaemonClient::openLocalPath(const QString &path) {

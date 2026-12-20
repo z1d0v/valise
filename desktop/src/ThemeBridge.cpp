@@ -3,9 +3,28 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QTextStream>
+
+static int queryHyprlandRounding() {
+    if (qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE")) {
+        return 6;
+    }
+    QProcess proc;
+    proc.start(QStringLiteral("hyprctl"), {QStringLiteral("getoption"), QStringLiteral("decoration:rounding"), QStringLiteral("-j")});
+    if (!proc.waitForFinished(350) || proc.exitCode() != 0) {
+        return 6;
+    }
+    const auto doc = QJsonDocument::fromJson(proc.readAllStandardOutput());
+    if (doc.isObject() && doc.object().contains(QStringLiteral("int"))) {
+        return qBound(0, doc.object().value(QStringLiteral("int")).toInt(6), 16);
+    }
+    return 6;
+}
 
 static QColor adjustLightness(const QColor &base, int delta) {
     QColor c = base.toHsl();
@@ -21,13 +40,19 @@ ThemeBridge::ThemeBridge(QObject *parent) : QObject(parent) {
         m_themeMode = saved;
     }
 
-    m_themePath = QDir::homePath() + QStringLiteral("/.config/omarchy/current/theme/colors.toml");
+    const QString stateTheme = QDir::homePath() + QStringLiteral("/.local/state/omarchy/current/theme/colors.toml");
+    const QString configTheme = QDir::homePath() + QStringLiteral("/.config/omarchy/current/theme/colors.toml");
+    m_themePath = QFileInfo::exists(stateTheme) ? stateTheme : configTheme;
+    m_radius = queryHyprlandRounding();
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &ThemeBridge::reload);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &ThemeBridge::reload);
 
-    const QString themeDir = QDir::homePath() + QStringLiteral("/.config/omarchy/current/theme");
-    if (QDir(themeDir).exists()) {
-        m_watcher.addPath(themeDir);
+    for (const QString &dir : {
+             QDir::homePath() + QStringLiteral("/.local/state/omarchy/current/theme"),
+             QDir::homePath() + QStringLiteral("/.config/omarchy/current/theme")}) {
+        if (QDir(dir).exists()) {
+            m_watcher.addPath(dir);
+        }
     }
     reload();
 }

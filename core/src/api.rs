@@ -826,7 +826,7 @@ function render(){
   if(!st) return;
   if(curTab==='files'){
     const parts = curPath ? curPath.split('/') : [];
-    let acc='', crumbs = `<span onclick="curPath='';load()">My Files</span>`;
+    let acc='', crumbs = `<span onclick="curPath='';load()">Vault</span>`;
     parts.forEach(p=>{ acc = acc? acc+'/'+p : p; const target=acc; crumbs += ` / <span onclick="curPath='${target}';load()">${p}</span>`; });
     v.innerHTML = `<div class="topbar"><div class="crumb">${crumbs}</div>
       <div style="display:flex;gap:8px;align-items:center">

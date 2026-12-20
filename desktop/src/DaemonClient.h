@@ -36,11 +36,14 @@ class DaemonClient : public QObject {
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY filesChanged)
     Q_PROPERTY(QVariantList fileEntries READ fileEntries NOTIFY filesChanged)
     Q_PROPERTY(QStringList allFolders READ allFolders NOTIFY allFoldersChanged)
+    Q_PROPERTY(bool canGoBack READ canGoBack NOTIFY filesChanged)
+    Q_PROPERTY(bool canGoForward READ canGoForward NOTIFY filesChanged)
     Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
     Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
 
 public:
     explicit DaemonClient(const QString &apiBase, QObject *parent = nullptr);
+    ~DaemonClient() override;
 
     bool connected() const { return m_connected; }
     QString deviceId() const { return m_deviceId; }
@@ -67,6 +70,8 @@ public:
     QString searchQuery() const { return m_searchQuery; }
     QVariantList fileEntries() const { return m_fileEntries; }
     QStringList allFolders() const { return m_allFolders; }
+    bool canGoBack() const { return m_historyIdx > 0; }
+    bool canGoForward() const { return m_historyIdx >= 0 && m_historyIdx + 1 < m_history.size(); }
     QString toastMessage() const { return m_toastMessage; }
     QString appVersion() const {
 #ifdef VALISE_VERSION
@@ -80,6 +85,8 @@ public:
     Q_INVOKABLE void refreshFiles();
     Q_INVOKABLE void browsePath(const QString &relPath);
     Q_INVOKABLE void navigateUp();
+    Q_INVOKABLE void goBack();
+    Q_INVOKABLE void goForward();
     Q_INVOKABLE void setSearchQuery(const QString &q);
     Q_INVOKABLE void createFolder(const QString &name);
     Q_INVOKABLE void pickAndImportFiles();
@@ -101,6 +108,10 @@ public:
     Q_INVOKABLE void openDriveItem(const QString &relPath);
     Q_INVOKABLE void openVaultFolder();
     Q_INVOKABLE QString driveItemUrl(const QString &relPath) const;
+    Q_INVOKABLE QString driveItemAbsPath(const QString &relPath) const;
+    Q_INVOKABLE QVariantMap readTextPreview(const QString &relPath, int maxBytes = 131072) const;
+    Q_INVOKABLE void requestPdfPreview(const QString &relPath, int maxPages = 8);
+    Q_INVOKABLE void clearPdfPreview();
     Q_INVOKABLE void openLocalPath(const QString &path);
     Q_INVOKABLE void setDiscoverable(bool enabled);
 
@@ -135,6 +146,7 @@ signals:
     void filesChanged();
     void allFoldersChanged();
     void toastChanged();
+    void pdfPreviewReady(const QString &relPath, const QStringList &pageUrls, const QString &error);
 
 private:
     void postJson(const QString &endpoint, const QVariantMap &payload, const QString &successHint = QString(), bool reloadFiles = false);
@@ -176,5 +188,9 @@ private:
     QString m_searchQuery;
     QVariantList m_fileEntries;
     QStringList m_allFolders;
+    QStringList m_history{QString()};
+    int m_historyIdx = 0;
+    QString m_pdfTempDir;
+    QString m_pdfActiveRel;
     QString m_toastMessage;
 };

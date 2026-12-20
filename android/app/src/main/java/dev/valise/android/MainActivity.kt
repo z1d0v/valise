@@ -29,9 +29,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -191,7 +193,7 @@ class MainActivity : ComponentActivity() {
             store.upsertFolder(
                 FolderConfig(
                     folderId = DEFAULT_VAULT_ID,
-                    label = existingVault?.label ?: "My Files",
+                    label = existingVault?.label ?: "Vault",
                     localPath = vaultDir.absolutePath,
                     enabled = existingVault?.enabled ?: true,
                     syncMode = existingVault?.syncMode ?: "send_receive"
@@ -1328,9 +1330,9 @@ private fun ValiseApp(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Text(
-                                            text = if (currentPath.isEmpty()) "Files" else currentPath.substringAfterLast('/'),
-                                            fontSize = 25.sp,
-                                            letterSpacing = (-0.5).sp,
+                                            text = if (currentPath.isEmpty()) "Vault" else currentPath.substringAfterLast('/'),
+                                            fontSize = 23.sp,
+                                            letterSpacing = (-0.4).sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = TextMain,
                                             maxLines = 1,
@@ -1368,15 +1370,6 @@ private fun ValiseApp(
                                             }
                                         }
                                     }
-                                    if (currentPath.isNotEmpty()) {
-                                        Text(
-                                            "Files / ${currentPath.replace("/", " / ")}",
-                                            fontSize = 11.sp,
-                                            color = TextSub,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
                                 }
                                 IconButton(onClick = { searchOpen = true }) {
                                     Icon(Icons.Default.Search, contentDescription = "Search", tint = TextSub)
@@ -1389,6 +1382,49 @@ private fun ValiseApp(
                                         modifier = Modifier.size(21.dp)
                                     )
                                 }
+                            }
+                        }
+                    }
+
+                    // Folio-style tappable top pwd breadcrumb strip (visible inside subfolders)
+                    if (currentPath.isNotEmpty() && selectedPaths.isEmpty() && !searchOpen) {
+                        val crumbScroll = rememberScrollState()
+                        val segments = remember(currentPath) { currentPath.split("/").filter { it.isNotEmpty() } }
+                        LaunchedEffect(currentPath) {
+                            crumbScroll.animateScrollTo(crumbScroll.maxValue)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(crumbScroll)
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Vault",
+                                fontSize = 12.5.sp,
+                                color = TextSub,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { currentPath = "" }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                            segments.forEachIndexed { idx, seg ->
+                                val isLast = idx == segments.lastIndex
+                                Text("/", fontSize = 12.sp, color = TextSub.copy(alpha = 0.45f))
+                                Text(
+                                    text = seg,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isLast) TextMain else TextSub,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable(enabled = !isLast) {
+                                            currentPath = segments.take(idx + 1).joinToString("/")
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                )
                             }
                         }
                     }
@@ -1595,18 +1631,18 @@ private fun ValiseApp(
                                                     toggleSelect(item.relPath)
                                                 }
                                             )
-                                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                                            .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(44.dp)
-                                                .clip(RoundedCornerShape(11.dp))
-                                                .background(if (selected) Accent else tint.copy(alpha = 0.14f))
+                                                .size(36.dp)
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .background(if (selected) Accent else tint.copy(alpha = 0.13f))
                                                 .border(
                                                     width = if (thumb != null || selected) 1.dp else 0.dp,
                                                     color = if (selected) Accent else Hairline,
-                                                    shape = RoundedCornerShape(11.dp)
+                                                    shape = RoundedCornerShape(9.dp)
                                                 ),
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -1615,7 +1651,7 @@ private fun ValiseApp(
                                                     Icons.Default.CheckCircle,
                                                     contentDescription = "Selected",
                                                     tint = ValiseColors.OnGold,
-                                                    modifier = Modifier.size(22.dp)
+                                                    modifier = Modifier.size(19.dp)
                                                 )
                                             } else if (thumb != null) {
                                                 Image(
@@ -1625,68 +1661,77 @@ private fun ValiseApp(
                                                     modifier = Modifier.fillMaxSize()
                                                 )
                                             } else {
-                                                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+                                                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(19.dp))
                                             }
                                         }
 
-                                        Spacer(Modifier.width(14.dp))
+                                        Spacer(Modifier.width(12.dp))
 
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 item.name,
-                                                fontSize = 15.sp,
+                                                fontSize = 14.5.sp,
                                                 fontWeight = if (item.isDir) FontWeight.Medium else FontWeight.Normal,
-                                                color = TextMain,
+                                                color = if (selected) Accent else TextMain,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
-                                            Spacer(Modifier.height(2.dp))
+                                            Spacer(Modifier.height(1.dp))
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
                                                 val meta = if (item.isDir) {
-                                                    "${item.itemCount} ${if (item.itemCount == 1) "item" else "items"}"
+                                                    if (item.itemCount == 0) "Empty"
+                                                    else "${item.itemCount} ${if (item.itemCount == 1) "item" else "items"}"
                                                 } else {
                                                     listOf(fmtBytes(item.size), fmtDate(item.mtimeMs))
                                                         .filter { it.isNotEmpty() }
-                                                        .joinToString(" • ")
+                                                        .joinToString(" · ")
                                                 }
-                                                Text(meta, fontSize = 12.sp, color = TextSub)
+                                                Text(meta, fontSize = 11.5.sp, color = TextSub)
                                                 if (item.isPinned) {
                                                     Icon(
                                                         Icons.Default.OfflinePin,
                                                         contentDescription = "Kept on device",
                                                         tint = OkGreen,
-                                                        modifier = Modifier.size(14.dp)
+                                                        modifier = Modifier.size(13.dp)
                                                     )
                                                 } else if (item.isCached && !item.isDir) {
                                                     Icon(
                                                         Icons.Default.CheckCircle,
                                                         contentDescription = "Cached",
-                                                        tint = TextSub,
-                                                        modifier = Modifier.size(13.dp)
+                                                        tint = TextSub.copy(alpha = 0.75f),
+                                                        modifier = Modifier.size(12.dp)
                                                     )
                                                 } else if (!item.isDir) {
                                                     Icon(
                                                         Icons.Default.CloudQueue,
                                                         contentDescription = "On device/server",
-                                                        tint = TextSub.copy(alpha = 0.6f),
-                                                        modifier = Modifier.size(13.dp)
+                                                        tint = TextSub.copy(alpha = 0.50f),
+                                                        modifier = Modifier.size(12.dp)
                                                     )
                                                 }
                                             }
                                         }
 
                                         if (selectedPaths.isEmpty()) {
-                                            IconButton(onClick = { activeItemSheet = item }) {
-                                                Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = TextSub)
+                                            IconButton(
+                                                onClick = { activeItemSheet = item },
+                                                modifier = Modifier.size(38.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.MoreVert,
+                                                    contentDescription = "Options",
+                                                    tint = TextSub.copy(alpha = 0.75f),
+                                                    modifier = Modifier.size(19.dp)
+                                                )
                                             }
                                         }
                                     }
                                     HorizontalDivider(
-                                        modifier = Modifier.padding(start = 74.dp, end = 16.dp),
-                                        color = Hairline.copy(alpha = 0.55f),
+                                        modifier = Modifier.padding(start = 64.dp, end = 16.dp),
+                                        color = Hairline.copy(alpha = 0.42f),
                                         thickness = 0.5.dp
                                     )
                                 }
@@ -2528,7 +2573,7 @@ private fun ValiseApp(
                 Spacer(Modifier.height(6.dp))
                 LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
                     items(folders) { dest ->
-                        val label = if (dest.isEmpty()) "My Files (Root)" else dest.replace("/", " / ")
+                        val label = if (dest.isEmpty()) "Vault (Root)" else dest.replace("/", " / ")
                         SheetActionRow(
                             icon = Icons.Default.Folder,
                             title = label,
@@ -2550,7 +2595,7 @@ private fun ValiseApp(
                                     refreshUi()
                                     if (moved.first > 0) {
                                         markLocalMutation()
-                                        val destLabel = if (dest.isEmpty()) "My Files" else dest.substringAfterLast('/')
+                                        val destLabel = if (dest.isEmpty()) "Vault" else dest.substringAfterLast('/')
                                         showToast("Moved ${moved.first} ${if (moved.first == 1) "item" else "items"} to $destLabel")
                                         syncAllReachable(silent = true)
                                     } else if (moved.second != null) {
@@ -2627,7 +2672,7 @@ private fun ValiseApp(
                         ) {
                             Icon(Icons.Default.Folder, contentDescription = null, tint = if (active) Accent else TextSub, modifier = Modifier.size(18.dp))
                             Text(
-                                if (dest.isEmpty()) "My Files (Root)" else dest.replace("/", " / "),
+                                if (dest.isEmpty()) "Vault (Root)" else dest.replace("/", " / "),
                                 color = if (active) TextMain else TextSub,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 fontSize = 13.5.sp
@@ -2774,7 +2819,7 @@ private fun ValiseBottomDock(
 ) {
     val haptic = LocalHapticFeedback.current
     val items = listOf(
-        Triple(0, Icons.Rounded.Folder, "Files"),
+        Triple(0, Icons.Rounded.Folder, "Vault"),
         Triple(1, Icons.Rounded.Link, "Pairing"),
     )
 

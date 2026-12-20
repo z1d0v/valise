@@ -76,7 +76,7 @@ impl DaemonHandle {
             let abs = std::fs::canonicalize(&vdir).unwrap_or(vdir);
             let _ = db.upsert_folder(
                 DEFAULT_VAULT_ID,
-                "My Files",
+                "Vault",
                 abs.to_string_lossy().as_ref(),
                 true,
                 "send_receive",

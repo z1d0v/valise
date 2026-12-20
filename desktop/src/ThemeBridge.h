@@ -8,6 +8,8 @@
 class ThemeBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY themeChanged)
+    Q_PROPERTY(bool isDark READ isDark NOTIFY themeChanged)
+    Q_PROPERTY(int radius READ radius NOTIFY themeChanged)
     Q_PROPERTY(QColor background READ background NOTIFY themeChanged)
     Q_PROPERTY(QColor surface READ surface NOTIFY themeChanged)
     Q_PROPERTY(QColor surfaceAlt READ surfaceAlt NOTIFY themeChanged)
@@ -26,6 +28,8 @@ public:
     QString themeMode() const { return m_themeMode; }
     Q_INVOKABLE void setThemeMode(const QString &mode);
 
+    bool isDark() const { return m_background.lightness() < 128; }
+    int radius() const { return m_radius; }
     QColor background() const { return m_background; }
     QColor surface() const { return m_surface; }
     QColor surfaceAlt() const { return m_surfaceAlt; }
@@ -50,6 +54,7 @@ private:
 
     QString m_themeMode{QStringLiteral("system")};
     QString m_themePath;
+    int m_radius = 6;
     QFileSystemWatcher m_watcher;
 
     QColor m_background{QStringLiteral("#000000")};

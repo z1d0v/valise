@@ -240,7 +240,7 @@ class CrossPlatformInteropTest {
 
             val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
             val phoneStore = VaultStore(File(phoneData, "state.json"))
-            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+            phoneStore.upsertFolder(FolderConfig("vault", "Vault", phoneVault.absolutePath, true))
             val engine = SyncEngine(phoneId, "android-phone", phoneStore)
 
             // 1. Initial selective catalog sync: browsable tree arrives, ZERO bulk downloads!
@@ -316,7 +316,7 @@ class CrossPlatformInteropTest {
             val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
             val fileCrypto = EncryptedFileStore.loadOrCreateFileBacked(phoneData)
             val phoneStore = VaultStore(File(phoneData, "state.json"))
-            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+            phoneStore.upsertFolder(FolderConfig("vault", "Vault", phoneVault.absolutePath, true))
 
             // Write an encrypted file on Android before syncing
             fileCrypto.writeEncryptedFromStream(secretFromPhone.byteInputStream(), File(phoneVault, "mobile_note.txt"))
@@ -386,7 +386,7 @@ class CrossPlatformInteropTest {
 
             val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
             val phoneStore = VaultStore(File(phoneData, "state.json"))
-            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+            phoneStore.upsertFolder(FolderConfig("vault", "Vault", phoneVault.absolutePath, true))
             val engine = SyncEngine(phoneId, "android-phone", phoneStore)
 
             val r = engine.syncWithPeer("127.0.0.1", syncPort, trustPeerNow = true, selectiveCatalogOnly = true)
@@ -448,7 +448,7 @@ class CrossPlatformInteropTest {
 
             val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
             val phoneStore = VaultStore(File(phoneData, "state.json"))
-            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+            phoneStore.upsertFolder(FolderConfig("vault", "Vault", phoneVault.absolutePath, true))
             val engine = SyncEngine(phoneId, "android-phone", phoneStore)
 
             // 1. Initial catalog sync (draft.txt stays uncached on Android!)
@@ -519,7 +519,7 @@ class CrossPlatformInteropTest {
             val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
             val fileCrypto = EncryptedFileStore.loadOrCreateFileBacked(phoneData)
             val phoneStore = VaultStore(File(phoneData, "state.json"))
-            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+            phoneStore.upsertFolder(FolderConfig("vault", "Vault", phoneVault.absolutePath, true))
 
             // Verify VLS3 hardware-wrapped DEK catalog payload encryption hides plaintext metadata
             val encMeta = fileCrypto.encryptString("Private/tax_2026.pdf")
@@ -651,7 +651,7 @@ class CrossPlatformInteropTest {
             val phoneId = DeviceIdentity.loadOrGeneratePair(phoneData)
             val fileCrypto = EncryptedFileStore.loadOrCreateFileBacked(phoneData)
             val phoneStore = VaultStore(File(phoneData, "state.json"))
-            phoneStore.upsertFolder(FolderConfig("vault", "My Files", phoneVault.absolutePath, true))
+            phoneStore.upsertFolder(FolderConfig("vault", "Vault", phoneVault.absolutePath, true))
             val engine = SyncEngine(phoneId, "android-v3", phoneStore, fileCrypto, opaqueBlobMode = true)
 
             // 1. Selective catalog sync across 561 files + 2 MiB binary transfers ZERO block bytes!
