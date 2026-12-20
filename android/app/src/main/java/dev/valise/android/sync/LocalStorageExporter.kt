@@ -75,7 +75,7 @@ object LocalStorageExporter {
         uri: Uri,
         targetDirRel: String,
         syncEngine: SyncEngine
-    ): FileRecord {
+    ): String {
         var displayName = "file_${System.currentTimeMillis()}"
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) {

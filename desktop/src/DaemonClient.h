@@ -16,6 +16,8 @@ class DaemonClient : public QObject {
     Q_PROPERTY(QString formattedId READ formattedId NOTIFY stateChanged)
     Q_PROPERTY(QString deviceName READ deviceName NOTIFY stateChanged)
     Q_PROPERTY(QString vaultRoot READ vaultRoot NOTIFY stateChanged)
+    Q_PROPERTY(QString vaultKeyFingerprint READ vaultKeyFingerprint NOTIFY stateChanged)
+    Q_PROPERTY(bool blindAnchor READ blindAnchor NOTIFY stateChanged)
     Q_PROPERTY(int syncPort READ syncPort NOTIFY stateChanged)
     Q_PROPERTY(bool discoverable READ discoverable NOTIFY discoverableChanged)
     Q_PROPERTY(int discoverableExpiresIn READ discoverableExpiresIn NOTIFY discoverableChanged)
@@ -51,6 +53,8 @@ public:
     QString formattedId() const { return m_formattedId; }
     QString deviceName() const { return m_deviceName; }
     QString vaultRoot() const { return m_vaultRoot; }
+    QString vaultKeyFingerprint() const { return m_vaultKeyFingerprint; }
+    bool blindAnchor() const { return m_blindAnchor; }
     int syncPort() const { return m_syncPort; }
     bool discoverable() const { return m_discoverable; }
     int discoverableExpiresIn() const { return m_discoverableExpiresIn; }
@@ -78,7 +82,7 @@ public:
 #ifdef VALISE_VERSION
         return QStringLiteral(VALISE_VERSION);
 #else
-        return QStringLiteral("0.9.4");
+        return QStringLiteral("0.10.0");
 #endif
     }
 
@@ -172,6 +176,8 @@ private:
     QString m_formattedId;
     QString m_deviceName{QStringLiteral("This Computer")};
     QString m_vaultRoot;
+    QString m_vaultKeyFingerprint;
+    bool m_blindAnchor = false;
     int m_syncPort = 47747;
     bool m_discoverable = false;
     int m_discoverableExpiresIn = 0;

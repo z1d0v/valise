@@ -1,12 +1,14 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
+use valise::blind::VaultKey;
 use valise::crypto::{format_device_id, DeviceIdentity};
 use valise::daemon::{load_or_generate_api_token, run_daemon, DaemonHandle};
 use valise::scanner::scan_folder;
 use valise::state::StateDb;
-use valise::sync::sync_with_peer;
+use valise::sync::{sync_with_peer_with_options, SyncSessionOptions};
 use valise::{DEFAULT_API_PORT, DEFAULT_SYNC_PORT};
 
 #[derive(Parser)]
@@ -36,11 +38,23 @@ enum Commands {
         /// Stay permanently discoverable on Wi-Fi (recommended for home Server)
         #[arg(long, default_value_t = false)]
         discoverable: bool,
+        /// Zero-Knowledge Blind Anchor mode: store & relay encrypted blobs without ever holding vault.key or plaintext filenames
+        #[arg(long, default_value_t = false)]
+        blind_anchor: bool,
     },
     /// Show this device's cryptographic Device ID
     Id,
     /// Print the local 0600 bearer token for authenticating to the loopback control API
     Token,
+    /// Inspect, export, or import the symmetric Zero-Knowledge Vault Key (never used on Blind Anchors)
+    VaultKey {
+        /// Print base64 vault key for secure offline backup
+        #[arg(long, default_value_t = false)]
+        export: bool,
+        /// Import a base64 vault key (overwrites local vault.key)
+        #[arg(long)]
+        import: Option<String>,
+    },
     /// Manage selected sync folders
     Folder {
         #[command(subcommand)]
@@ -139,9 +153,11 @@ async fn main() -> Result<()> {
             api_port,
             open_pairing,
             discoverable,
+            blind_anchor,
         } => {
             let dev_name = name.unwrap_or_else(default_device_name);
-            let daemon = DaemonHandle::new(&data_dir, dev_name, port, api_port)?;
+            let daemon =
+                DaemonHandle::new_with_mode(&data_dir, dev_name, port, api_port, blind_anchor)?;
             if open_pairing {
                 daemon.set_pairing_open(true);
             }
@@ -149,12 +165,20 @@ async fn main() -> Result<()> {
                 daemon.set_always_discoverable(true);
             }
             println!(
-                "Valise '{}' | Device ID: {}",
+                "Valise '{}' | Device ID: {}{}",
                 daemon.device_name,
-                format_device_id(&daemon.identity.device_id)
+                format_device_id(&daemon.identity.device_id),
+                if blind_anchor {
+                    " [ZERO-KNOWLEDGE BLIND ANCHOR]"
+                } else {
+                    ""
+                }
             );
             println!("  Sync TCP : 0.0.0.0:{}", daemon.sync_port);
             println!("  Web/API  : http://127.0.0.1:{}", daemon.api_port);
+            if let Some(fp) = daemon.vault_key_fingerprint() {
+                println!("  VaultKey : {fp}");
+            }
             run_daemon(daemon).await?;
         }
         Commands::Id => {
@@ -166,6 +190,22 @@ async fn main() -> Result<()> {
         Commands::Token => {
             let token = load_or_generate_api_token(&data_dir.join("api.token"))?;
             println!("{token}");
+        }
+        Commands::VaultKey { export, import } => {
+            let vk_path = data_dir.join("vault.key");
+            if let Some(b64) = import {
+                let vk = VaultKey::from_base64(&b64)?;
+                vk.save_to(&vk_path)?;
+                println!("Imported Vault Key | Fingerprint: {}", vk.fingerprint());
+            } else {
+                let vk = VaultKey::load_or_generate(&vk_path)?;
+                if export {
+                    println!("{}", vk.to_base64());
+                } else {
+                    println!("Vault Key Fingerprint : {}", vk.fingerprint());
+                    println!("Stored (0600)         : {}", vk_path.display());
+                }
+            }
         }
         Commands::Folder { action } => {
             let id = DeviceIdentity::load_or_generate(&data_dir.join("identity.key"))?;
@@ -255,14 +295,25 @@ async fn main() -> Result<()> {
         Commands::Sync { addr, name, pair } => {
             let id = DeviceIdentity::load_or_generate(&data_dir.join("identity.key"))?;
             let db = StateDb::open(&data_dir.join("state.db"))?;
+            let vk_path = data_dir.join("vault.key");
+            let vk = VaultKey::load_or_generate(&vk_path)?;
             for f in db.list_folders()?.into_iter().filter(|f| f.enabled) {
                 let _ = scan_folder(&db, &f, &id.device_id);
             }
             let dev_name = name.unwrap_or_else(default_device_name);
-            let res = sync_with_peer(&addr, &id, &dev_name, &db, pair).await?;
+            let opts = SyncSessionOptions {
+                vault_key: Some(Arc::new(RwLock::new(Some(vk)))),
+                vault_key_path: Some(vk_path),
+                ..Default::default()
+            };
+            let res = sync_with_peer_with_options(&addr, &id, &dev_name, &db, pair, opts).await?;
             println!(
-                "Session with {} ({}) | SAS {} | trusted={}",
-                res.peer_name, res.peer_id, res.sas_code, res.trusted
+                "Session with {} ({}){} | SAS {} | trusted={}",
+                res.peer_name,
+                res.peer_id,
+                if res.peer_is_blind_anchor { " [Blind Anchor]" } else { "" },
+                res.sas_code,
+                res.trusted
             );
             if res.trusted {
                 println!(

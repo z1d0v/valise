@@ -1,10 +1,18 @@
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
 use walkdir::WalkDir;
 
+#[cfg(target_os = "linux")]
 use crate::{STAGE_DIR_NAME, TMP_PREFIX, TRASH_DIR_NAME};
 
 /// Zero-dependency recursive Linux `inotify` filesystem watcher with debouncing.

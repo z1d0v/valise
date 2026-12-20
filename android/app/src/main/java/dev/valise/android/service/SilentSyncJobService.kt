@@ -8,10 +8,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Build
 import dev.valise.android.crypto.DEFAULT_SYNC_PORT
-import dev.valise.android.crypto.DeviceIdentity
-import dev.valise.android.crypto.EncryptedFileStore
 import dev.valise.android.network.TrustedWifiGuard
-import dev.valise.android.sync.SqliteVaultStore
+import dev.valise.android.sync.RustCoreBridge
+import dev.valise.android.sync.RustVaultStore
 import dev.valise.android.sync.SyncEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +21,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 /**
- * Silent, zero-notification background Wi-Fi sync powered by Android's native JobScheduler.
+ * Silent, zero-notification background Wi-Fi sync powered by Android's native JobScheduler
+ * and the shared native Rust `ValiseMobileEngine` (via UniFFI).
  *
  * Wakes roughly every 15 minutes only on unmetered Wi-Fi, verifies the current network's
  * gateway/subnet fingerprint against previously synced home networks (zero probes on public Wi-Fi),
@@ -77,15 +77,13 @@ class SilentSyncJobService : JobService() {
         activeJob?.cancel()
         activeJob = scope.launch {
             try {
-                val dataDir = File(appCtx.filesDir, "valise")
-                val identity = DeviceIdentity.loadOrGenerateHardwareBacked(dataDir)
-                val fileCrypto = EncryptedFileStore.loadOrCreateHardwareBacked(dataDir)
-                val store = SqliteVaultStore.getInstance(appCtx, fileCrypto)
+                val (nativeEngine, _, fileCrypto) = RustCoreBridge.openForApp(appCtx)
+                val vaultDir = File(appCtx.filesDir, "vault").apply { mkdirs() }
+                val store = RustVaultStore(nativeEngine, vaultDir)
                 val peers = store.listTrustedPeers()
                 if (peers.isEmpty()) return@launch
 
-                val devName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
-                val engine = SyncEngine(identity, devName, store, fileCrypto, opaqueBlobMode = true)
+                val engine = SyncEngine(nativeEngine, vaultDir, fileCrypto)
 
                 val reachedHosts = mutableListOf<String>()
                 var fanOutNeeded = false

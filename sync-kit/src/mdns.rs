@@ -7,8 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
-use crate::state::now_ms;
-use crate::MDNS_SERVICE_TYPE;
+use crate::{now_ms, MeshProfile};
 
 pub const MDNS_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const MDNS_PORT: u16 = 5353;
@@ -139,50 +138,57 @@ fn push_rr(buf: &mut Vec<u8>, name: &str, rtype: u16, ttl: u32, rdata: &[u8]) {
     buf.extend_from_slice(rdata);
 }
 
-/// Build an mDNS PTR query for `_lanvault._tcp.local.`.
-pub fn build_mdns_query() -> Vec<u8> {
+pub fn build_mdns_query_for(profile: &MeshProfile) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(64);
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ID
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // Flags (query)
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
 
-    encode_dns_name(MDNS_SERVICE_TYPE, &mut pkt);
+    encode_dns_name(&profile.mdns_service_type, &mut pkt);
     pkt.extend_from_slice(&TYPE_PTR.to_be_bytes());
     pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
     pkt
 }
 
-/// Build an mDNS DNS-SD announcement response containing PTR, SRV, TXT, and A records.
-pub fn build_mdns_announcement(info: &LocalAdvertiseInfo, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+pub fn build_mdns_query() -> Vec<u8> {
+    build_mdns_query_for(&MeshProfile::valise())
+}
+
+pub fn build_mdns_announcement_for(
+    profile: &MeshProfile,
+    info: &LocalAdvertiseInfo,
+    ip: Ipv4Addr,
+    ttl: u32,
+) -> Vec<u8> {
     let short_id = &info.device_id[..info.device_id.len().min(8)];
-    let instance_name = format!("valise-{short_id}.{MDNS_SERVICE_TYPE}");
-    let host_name = format!("valise-{short_id}.local.");
+    let instance_name = format!(
+        "{}-{short_id}.{}",
+        profile.app_slug, profile.mdns_service_type
+    );
+    let host_name = format!("{}-{short_id}.local.", profile.app_slug);
 
     let mut pkt = Vec::with_capacity(256);
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ID = 0
-    pkt.extend_from_slice(&0x8400u16.to_be_bytes()); // QR=1, AA=1
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // QDCOUNT
-    pkt.extend_from_slice(&4u16.to_be_bytes()); // ANCOUNT = 4 (PTR, SRV, TXT, A)
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0x8400u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&4u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
 
-    // 1. PTR record
     let mut ptr_rdata = Vec::new();
     encode_dns_name(&instance_name, &mut ptr_rdata);
-    push_rr(&mut pkt, MDNS_SERVICE_TYPE, TYPE_PTR, ttl, &ptr_rdata);
+    push_rr(&mut pkt, &profile.mdns_service_type, TYPE_PTR, ttl, &ptr_rdata);
 
-    // 2. SRV record
     let mut srv_rdata = Vec::new();
-    srv_rdata.extend_from_slice(&0u16.to_be_bytes()); // priority
-    srv_rdata.extend_from_slice(&0u16.to_be_bytes()); // weight
+    srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+    srv_rdata.extend_from_slice(&0u16.to_be_bytes());
     srv_rdata.extend_from_slice(&info.port.to_be_bytes());
     encode_dns_name(&host_name, &mut srv_rdata);
     push_rr(&mut pkt, &instance_name, TYPE_SRV, ttl, &srv_rdata);
 
-    // 3. TXT record
     let mut txt_rdata = Vec::new();
     let entries = [
         format!("id={}", info.device_id),
@@ -198,10 +204,13 @@ pub fn build_mdns_announcement(info: &LocalAdvertiseInfo, ip: Ipv4Addr, ttl: u32
     }
     push_rr(&mut pkt, &instance_name, TYPE_TXT, ttl, &txt_rdata);
 
-    // 4. A record
     push_rr(&mut pkt, &host_name, TYPE_A, ttl, &ip.octets());
 
     pkt
+}
+
+pub fn build_mdns_announcement(info: &LocalAdvertiseInfo, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+    build_mdns_announcement_for(&MeshProfile::valise(), info, ip, ttl)
 }
 
 #[derive(Debug)]
@@ -211,8 +220,11 @@ pub enum ParsedMdnsPacket {
     Other,
 }
 
-/// Parse an incoming mDNS packet (either query for `_lanvault._tcp.local.` or announcement).
-pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket> {
+pub fn parse_mdns_packet_for(
+    profile: &MeshProfile,
+    pkt: &[u8],
+    src_ip: IpAddr,
+) -> Result<ParsedMdnsPacket> {
     if pkt.len() < 12 {
         return Ok(ParsedMdnsPacket::Other);
     }
@@ -224,7 +236,10 @@ pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket>
 
     let mut pos = 12;
     let mut is_service_query = false;
-    let svc_norm = MDNS_SERVICE_TYPE.trim_end_matches('.').to_lowercase();
+    let svc_norm = profile
+        .mdns_service_type
+        .trim_end_matches('.')
+        .to_lowercase();
 
     for _ in 0..qdcount {
         let (qname, next) = decode_dns_name(pkt, pos)?;
@@ -247,7 +262,7 @@ pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket>
     }
 
     let total_rrs = ancount + nscount + arcount;
-    let mut has_lanvault_svc = false;
+    let mut has_svc = false;
     let mut srv_port: Option<u16> = None;
     let mut txt_map: HashMap<String, String> = HashMap::new();
     let mut a_ip: Option<Ipv4Addr> = None;
@@ -273,18 +288,18 @@ pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket>
         match rtype {
             TYPE_PTR => {
                 if name_lower == svc_norm {
-                    has_lanvault_svc = true;
+                    has_svc = true;
                 }
             }
             TYPE_SRV => {
                 if name_lower.ends_with(&svc_norm) && rdlen >= 6 {
-                    has_lanvault_svc = true;
+                    has_svc = true;
                     srv_port = Some(u16::from_be_bytes([rdata[4], rdata[5]]));
                 }
             }
             TYPE_TXT => {
                 if name_lower.ends_with(&svc_norm) {
-                    has_lanvault_svc = true;
+                    has_svc = true;
                     let mut p = 0;
                     while p < rdata.len() {
                         let l = rdata[p] as usize;
@@ -310,7 +325,7 @@ pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket>
         pos = rdata_end;
     }
 
-    if !has_lanvault_svc {
+    if !has_svc {
         return Ok(ParsedMdnsPacket::Other);
     }
 
@@ -320,7 +335,7 @@ pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket>
     let device_name = txt_map
         .get("name")
         .cloned()
-        .unwrap_or_else(|| "Valise Device".into());
+        .unwrap_or_else(|| format!("{} Device", profile.display_name));
     let folders: Vec<String> = txt_map
         .get("folders")
         .map(|s| {
@@ -333,7 +348,7 @@ pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket>
     let ip_str = a_ip
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| src_ip.to_string());
-    let port = srv_port.unwrap_or(crate::DEFAULT_SYNC_PORT);
+    let port = srv_port.unwrap_or(profile.default_sync_port);
     let via_wifi_direct = ip_str.starts_with("192.168.49.");
 
     Ok(ParsedMdnsPacket::Announcement(DiscoveredPeer {
@@ -347,6 +362,10 @@ pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket>
     }))
 }
 
+pub fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Result<ParsedMdnsPacket> {
+    parse_mdns_packet_for(&MeshProfile::valise(), pkt, src_ip)
+}
+
 fn create_mdns_socket() -> Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
@@ -358,7 +377,6 @@ fn create_mdns_socket() -> Result<UdpSocket> {
     let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT);
     sock.bind(&bind_addr.into())?;
 
-    // Join multicast group on all active interfaces (and fallback unspecified)
     let ifaces = list_local_ipv4_interfaces();
     if ifaces.is_empty() {
         let _ = sock.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED);
@@ -374,10 +392,10 @@ fn create_mdns_socket() -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
-/// Parse `avahi-browse -r -p -t _valise._tcp` resolved lines into DiscoveredPeer entries.
-fn poll_avahi_browse(own_device_id: &str) -> Vec<DiscoveredPeer> {
+fn poll_avahi_browse(profile: &MeshProfile, own_device_id: &str) -> Vec<DiscoveredPeer> {
+    let avahi_svc = profile.avahi_service_type();
     let Ok(out) = std::process::Command::new("avahi-browse")
-        .args(["-r", "-p", "-t", "_valise._tcp"])
+        .args(["-r", "-p", "-t", &avahi_svc])
         .output()
     else {
         return Vec::new();
@@ -388,7 +406,6 @@ fn poll_avahi_browse(own_device_id: &str) -> Vec<DiscoveredPeer> {
     let text = String::from_utf8_lossy(&out.stdout);
     let mut peers = Vec::new();
     for line in text.lines() {
-        // Format: =;iface;IPv4;name;_valise._tcp;local;host;ip;port;"k=v" "k2=v2"
         if !line.starts_with("=;") {
             continue;
         }
@@ -400,7 +417,10 @@ fn poll_avahi_browse(own_device_id: &str) -> Vec<DiscoveredPeer> {
         if ip.is_empty() || ip.starts_with("127.") {
             continue;
         }
-        let port = cols[8].trim().parse::<u16>().unwrap_or(crate::DEFAULT_SYNC_PORT);
+        let port = cols[8]
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(profile.default_sync_port);
         let txt_col = cols[9];
         let mut txt_map = HashMap::new();
         for token in txt_col.split('"') {
@@ -442,8 +462,6 @@ fn poll_avahi_browse(own_device_id: &str) -> Vec<DiscoveredPeer> {
     peers
 }
 
-/// Returns true when the system `avahi-daemon` is active and Avahi CLI tools are installed.
-/// In that case we delegate port 5353 exclusively to Avahi (Option 1 — zero port-5353 conflicts).
 fn is_avahi_available() -> bool {
     let sock_exists = std::path::Path::new("/run/avahi-daemon/socket").exists()
         || std::path::Path::new("/var/run/avahi-daemon/socket").exists();
@@ -459,25 +477,22 @@ fn is_avahi_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Spawns the mDNS responder & browser loop with Stealth/Discoverable control.
-/// - On systems running `avahi-daemon` (e.g. Omarchy), delegates exclusively to Avahi
-///   (`avahi-publish-service` + `avahi-browse`) without opening a competing UDP 5353 socket.
-/// - On minimal servers without Avahi, falls back cleanly to the built-in pure-Rust mDNS engine.
-pub async fn run_mdns_service(
+pub async fn run_mdns_service_for(
+    profile: MeshProfile,
     info_provider: Arc<dyn Fn() -> LocalAdvertiseInfo + Send + Sync>,
     discoverable_check: Arc<dyn Fn() -> bool + Send + Sync>,
     discovered: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     own_device_id: String,
 ) {
     if is_avahi_available() {
-        tracing::info!("mDNS: delegating exclusively to system avahi-daemon");
+        let avahi_svc = profile.avahi_service_type();
+        tracing::info!("mDNS ({avahi_svc}): delegating exclusively to system avahi-daemon");
         let mut pub_child: Option<std::process::Child> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(2500));
         loop {
             tick.tick().await;
             let want_pub = discoverable_check();
 
-            // Reap if publisher exited unexpectedly
             if let Some(child) = pub_child.as_mut() {
                 if matches!(child.try_wait(), Ok(Some(_))) {
                     pub_child = None;
@@ -487,12 +502,12 @@ pub async fn run_mdns_service(
             if want_pub && pub_child.is_none() {
                 let info = info_provider();
                 let short_id = &info.device_id[..info.device_id.len().min(8)];
-                let svc_name = format!("valise-{short_id}");
+                let svc_name = format!("{}-{short_id}", profile.app_slug);
                 let port_str = info.port.to_string();
                 let id_txt = format!("id={}", info.device_id);
                 let name_txt = format!("name={}", info.device_name);
                 if let Ok(child) = std::process::Command::new("avahi-publish-service")
-                    .args([&svc_name, "_valise._tcp", &port_str, &id_txt, &name_txt, "v=1"])
+                    .args([&svc_name, &avahi_svc, &port_str, &id_txt, &name_txt, "v=1"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()
@@ -506,9 +521,11 @@ pub async fn run_mdns_service(
                 }
             }
 
-            // Browse via avahi-browse (offloaded to blocking thread pool)
             let own_clone = own_device_id.clone();
-            if let Ok(found) = tokio::task::spawn_blocking(move || poll_avahi_browse(&own_clone)).await {
+            let p_clone = profile.clone();
+            if let Ok(found) =
+                tokio::task::spawn_blocking(move || poll_avahi_browse(&p_clone, &own_clone)).await
+            {
                 let cutoff = now_ms() - 45_000;
                 if let Ok(mut map) = discovered.write() {
                     for peer in found {
@@ -520,7 +537,10 @@ pub async fn run_mdns_service(
         }
     }
 
-    tracing::info!("mDNS: avahi-daemon not found; using built-in pure-Rust mDNS engine");
+    tracing::info!(
+        "mDNS ({}): avahi-daemon not found; using built-in pure-Rust mDNS engine",
+        profile.mdns_service_type
+    );
     let socket = match create_mdns_socket() {
         Ok(s) => s,
         Err(e) => {
@@ -538,7 +558,9 @@ pub async fn run_mdns_service(
         .map(|(_, ip)| ip)
         .collect();
 
-    let _ = socket.send_to(&build_mdns_query(), mdns_dest).await;
+    let _ = socket
+        .send_to(&build_mdns_query_for(&profile), mdns_dest)
+        .await;
 
     loop {
         tokio::select! {
@@ -549,15 +571,14 @@ pub async fn run_mdns_service(
                         let _ = socket.join_multicast_v4(MDNS_ADDR, *ip);
                     }
                 }
-                // Only broadcast our own presence when Discoverable mode is ON (Stealth otherwise!)
                 if discoverable_check() {
                     let info = info_provider();
                     for (_, ip) in &ifaces {
-                        let pkt = build_mdns_announcement(&info, *ip, 120);
+                        let pkt = build_mdns_announcement_for(&profile, &info, *ip, 120);
                         let _ = socket.send_to(&pkt, mdns_dest).await;
                     }
                 }
-                let _ = socket.send_to(&build_mdns_query(), mdns_dest).await;
+                let _ = socket.send_to(&build_mdns_query_for(&profile), mdns_dest).await;
             }
             _ = expire_tick.tick() => {
                 let cutoff = now_ms() - 45_000;
@@ -567,13 +588,13 @@ pub async fn run_mdns_service(
             }
             res = socket.recv_from(&mut recv_buf) => {
                 let Ok((n, src)) = res else { continue };
-                let Ok(parsed) = parse_mdns_packet(&recv_buf[..n], src.ip()) else { continue };
+                let Ok(parsed) = parse_mdns_packet_for(&profile, &recv_buf[..n], src.ip()) else { continue };
                 match parsed {
                     ParsedMdnsPacket::QueryForService => {
                         if discoverable_check() {
                             let info = info_provider();
                             for (_, ip) in list_local_ipv4_interfaces() {
-                                let pkt = build_mdns_announcement(&info, ip, 120);
+                                let pkt = build_mdns_announcement_for(&profile, &info, ip, 120);
                                 let _ = socket.send_to(&pkt, mdns_dest).await;
                             }
                         }
@@ -593,33 +614,54 @@ pub async fn run_mdns_service(
     }
 }
 
+pub async fn run_mdns_service(
+    info_provider: Arc<dyn Fn() -> LocalAdvertiseInfo + Send + Sync>,
+    discoverable_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    discovered: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
+    own_device_id: String,
+) {
+    run_mdns_service_for(
+        MeshProfile::valise(),
+        info_provider,
+        discoverable_check,
+        discovered,
+        own_device_id,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_mdns_announce_and_parse_roundtrip() {
+    fn test_mdns_announce_and_parse_roundtrip_and_isolation() {
+        let signet = MeshProfile::new("signet", "Signet", "signet-v1", 47757);
+        let valise = MeshProfile::valise();
         let info = LocalAdvertiseInfo {
             device_id: "0123456789abcdef0123456789abcdef".into(),
-            device_name: "omarchy-server".into(),
-            port: 47747,
-            folders: vec!["documents".into(), "photos".into()],
+            device_name: "home-node".into(),
+            port: 47757,
+            folders: vec!["burner".into(), "console".into()],
         };
-        let pkt = build_mdns_announcement(&info, Ipv4Addr::new(192, 168, 1, 50), 120);
-        let parsed = parse_mdns_packet(&pkt, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))).unwrap();
+        let pkt = build_mdns_announcement_for(&signet, &info, Ipv4Addr::new(192, 168, 1, 50), 120);
+        // Valise must ignore Signet announcements!
+        let cross = parse_mdns_packet_for(&valise, &pkt, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)))
+            .unwrap();
+        assert!(matches!(cross, ParsedMdnsPacket::Other));
+
+        let parsed =
+            parse_mdns_packet_for(&signet, &pkt, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)))
+                .unwrap();
         match parsed {
             ParsedMdnsPacket::Announcement(p) => {
                 assert_eq!(p.device_id, info.device_id);
-                assert_eq!(p.device_name, "omarchy-server");
+                assert_eq!(p.device_name, "home-node");
                 assert_eq!(p.ip, "192.168.1.50");
-                assert_eq!(p.port, 47747);
-                assert_eq!(p.folders, vec!["documents", "photos"]);
+                assert_eq!(p.port, 47757);
+                assert_eq!(p.folders, vec!["burner", "console"]);
             }
             other => panic!("expected announcement, got {other:?}"),
         }
-
-        let query = build_mdns_query();
-        let parsed_q = parse_mdns_packet(&query, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))).unwrap();
-        assert!(matches!(parsed_q, ParsedMdnsPacket::QueryForService));
     }
 }

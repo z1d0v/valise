@@ -157,6 +157,8 @@ void DaemonClient::refresh() {
         m_formattedId = obj.value(QStringLiteral("formatted_id")).toString();
         m_deviceName = obj.value(QStringLiteral("device_name")).toString();
         m_vaultRoot = obj.value(QStringLiteral("vault_root")).toString();
+        m_vaultKeyFingerprint = obj.value(QStringLiteral("vault_key_fp")).toString();
+        m_blindAnchor = obj.value(QStringLiteral("blind_anchor")).toBool(false);
         m_syncPort = obj.value(QStringLiteral("sync_port")).toInt(47747);
         const bool serverDisc = obj.value(QStringLiteral("discoverable")).toBool(false);
         const int serverExp = obj.value(QStringLiteral("discoverable_expires_in_secs")).toInt(0);

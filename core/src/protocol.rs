@@ -28,17 +28,42 @@ pub struct FileEntryWire {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlindEntryWire {
+    pub blind_id: String,
+    pub enc_meta_b64: String,
+    #[serde(default)]
+    pub deleted: bool,
+    pub version: VersionVector,
+    pub modified_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlindChunkHashWire {
+    pub hash: String, // SHA-256(ciphertext)
+    pub len: u32,     // ciphertext length
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMsg {
     /// Trust gate after mutual auth handshake.
+    /// Optional blind-anchor & vault-key fields default safely for backwards compatibility.
     TrustStatus {
         trusted: bool,
         pairing_pending: bool,
         message: String,
+        #[serde(default)]
+        blind_anchor: bool,
+        #[serde(default)]
+        vault_key_fp: Option<String>,
+        #[serde(default)]
+        vault_key_b64: Option<String>,
     },
     /// Advertise which selected folders this peer has enabled.
     FolderList {
         folders: Vec<FolderOffer>,
+        #[serde(default)]
+        vault_key_b64: Option<String>,
     },
     /// Send a bounded batch of lightweight file metadata (chunks omitted) for a shared folder.
     FolderIndex {
@@ -60,6 +85,29 @@ pub enum ControlMsg {
     },
     /// Signals all requested file chunk lists for this folder have been transmitted.
     FileChunksComplete {
+        folder_id: String,
+    },
+    /// Zero-Knowledge Blind Anchor: bounded batch of opaque encrypted catalog metadata.
+    BlindIndex {
+        folder_id: String,
+        entries: Vec<BlindEntryWire>,
+        #[serde(default)]
+        has_more: bool,
+    },
+    /// Zero-Knowledge Blind Anchor: request encrypted chunk maps for specific blind_ids.
+    RequestBlindChunks {
+        folder_id: String,
+        blind_ids: Vec<String>,
+    },
+    /// Zero-Knowledge Blind Anchor: encrypted chunk map + opaque ciphertext chunk hashes.
+    BlindChunks {
+        folder_id: String,
+        blind_id: String,
+        enc_chunks_b64: String,
+        enc_chunk_hashes: Vec<BlindChunkHashWire>,
+    },
+    /// Zero-Knowledge Blind Anchor: all requested blind chunk maps sent.
+    BlindChunksComplete {
         folder_id: String,
     },
     /// Request a bounded batch of missing block hashes (streaming, zero-OOM).

@@ -63,7 +63,8 @@ data class TrustedPeer(
     @SerializedName("device_name") val deviceName: String,
     @SerializedName("identity_pub_b64") val identityPubB64: String,
     @SerializedName("last_addr") val lastAddr: String? = null,
-    @SerializedName("paired_at") val pairedAt: Long = System.currentTimeMillis()
+    @SerializedName("paired_at") val pairedAt: Long = System.currentTimeMillis(),
+    @SerializedName("is_blind_anchor") val isBlindAnchor: Boolean = false
 )
 
 data class PendingPair(

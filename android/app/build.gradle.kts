@@ -30,8 +30,11 @@ android {
         applicationId = "dev.valise.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
+        versionCode = 13
         versionName = valiseVersion
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     signingConfigs {
@@ -84,6 +87,15 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.all {
+            it.systemProperty(
+                "jna.library.path",
+                "${project.projectDir}/src/test/resources/linux-x86-64:${rootProject.projectDir}/../android-core/target/release"
+            )
+        }
+    }
+
     applicationVariants.all {
         val variant = this
         outputs
@@ -108,6 +120,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("com.google.code.gson:gson:2.10.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("net.java.dev.jna:jna:5.15.0@aar")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("net.java.dev.jna:jna:5.15.0")
 }

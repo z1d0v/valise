@@ -1,6 +1,12 @@
 # Rust build outputs
 core/target/
+sync-kit/target/
+android-core/target/
 **/*.rs.bk
+
+# Generated Android native JNI libraries (rebuilt by scripts/build-android-core.sh)
+android/app/src/main/jniLibs/
+android/app/src/test/resources/linux-x86-64/
 
 # Qt / CMake desktop build outputs
 desktop/build/

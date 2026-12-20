@@ -16,8 +16,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,12 +45,19 @@ fun ValiseSettingsSheet(
     onToggleSilentWifiSync: (Boolean) -> Unit,
     hardwareIdentity: Boolean,
     hardwareStorage: Boolean,
+    vaultKeyFingerprint: String?,
     events: List<SyncEventRecord>,
     onClearUnpinnedCache: () -> Unit,
+    onWipeAllCacheAndPins: () -> Unit,
+    onImportVaultKey: (String) -> Unit,
+    onCopyVaultKeyFingerprint: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val uriHandler = LocalUriHandler.current
+    val clipboard = LocalClipboardManager.current
+    var showWipeConfirm by remember { mutableStateOf(false) }
+    var showImportKeyDialog by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -161,14 +170,25 @@ fun ValiseSettingsSheet(
                     fontSize = 12.sp,
                     color = ValiseColors.Muted
                 )
-                if (cachedCount > 0) {
+                if (cachedCount > 0 || pinnedCount > 0) {
                     Spacer(Modifier.height(2.dp))
-                    TextButton(
-                        onClick = onClearUnpinnedCache,
-                        contentPadding = PaddingValues(0.dp),
-                        modifier = Modifier.height(30.dp)
-                    ) {
-                        Text("Clear unpinned cache", color = ValiseColors.Gold, fontSize = 12.5.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        if (cachedCount > 0) {
+                            TextButton(
+                                onClick = onClearUnpinnedCache,
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("Clear unpinned cache", color = ValiseColors.Gold, fontSize = 12.5.sp)
+                            }
+                        }
+                        TextButton(
+                            onClick = { showWipeConfirm = true },
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text("Wipe all & pins", color = ValiseColors.Danger, fontSize = 12.5.sp)
+                        }
                     }
                 }
             }
@@ -197,6 +217,63 @@ fun ValiseSettingsSheet(
                 checked = silentWifiSync,
                 onCheckedChange = onToggleSilentWifiSync
             )
+
+            Spacer(Modifier.height(8.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ValiseColors.SurfaceElev)
+                    .border(1.dp, ValiseColors.Border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Vault Key (Blind Anchor)",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = ValiseColors.Ink
+                    )
+                    if (!vaultKeyFingerprint.isNullOrBlank()) {
+                        Text(
+                            text = "Copy",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ValiseColors.Gold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    clipboard.setText(AnnotatedString(vaultKeyFingerprint))
+                                    onCopyVaultKeyFingerprint(vaultKeyFingerprint)
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    } else {
+                        Text(
+                            text = "Import",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ValiseColors.Gold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { showImportKeyDialog = true }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = vaultKeyFingerprint
+                        ?: "Sync with a paired workstation or import your key to use a Zero-Knowledge Blind Anchor.",
+                    fontSize = 11.5.sp,
+                    fontFamily = if (!vaultKeyFingerprint.isNullOrBlank()) FontFamily.Monospace else FontFamily.Default,
+                    color = if (!vaultKeyFingerprint.isNullOrBlank()) ValiseColors.Gold else ValiseColors.Muted
+                )
+            }
 
             if (events.isNotEmpty()) {
                 Spacer(Modifier.height(18.dp))
@@ -316,8 +393,8 @@ fun ValiseSettingsSheet(
                 )
                 HorizontalDivider(thickness = 0.8.dp, color = ValiseColors.Border)
                 AboutMetaRow(
-                    label = "Encryption",
-                    value = if (hardwareIdentity) "Protocol v3 · Hardware Keystore" else "Protocol v3 · P-256 AES-GCM"
+                    label = "Sync Core",
+                    value = if (hardwareIdentity) "Rust sovereign-sync · Hardware Key" else "Rust sovereign-sync · P-256 AES-GCM"
                 )
                 HorizontalDivider(thickness = 0.8.dp, color = ValiseColors.Border)
                 AboutMetaRow(
@@ -331,6 +408,73 @@ fun ValiseSettingsSheet(
                 )
             }
         }
+    }
+
+    if (showWipeConfirm) {
+        AlertDialog(
+            onDismissRequest = { showWipeConfirm = false },
+            containerColor = ValiseColors.Surface,
+            title = { Text("Wipe local cache & pins?", color = ValiseColors.Ink) },
+            text = {
+                Text(
+                    "Removes every cached file and offline pin from this phone. Your files stay completely safe on your paired computers and servers.",
+                    color = ValiseColors.Muted,
+                    fontSize = 13.5.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ValiseColors.Danger,
+                        contentColor = Color.White
+                    ),
+                    onClick = {
+                        showWipeConfirm = false
+                        onWipeAllCacheAndPins()
+                    }
+                ) { Text("Wipe Phone Cache") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWipeConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showImportKeyDialog) {
+        var keyText by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showImportKeyDialog = false },
+            containerColor = ValiseColors.Surface,
+            title = { Text("Import Vault Key", color = ValiseColors.Ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Paste the Base64 key from `valise vault-key --export` to unlock a Zero-Knowledge Blind Anchor.",
+                        color = ValiseColors.Muted,
+                        fontSize = 12.5.sp
+                    )
+                    OutlinedTextField(
+                        value = keyText,
+                        onValueChange = { keyText = it },
+                        placeholder = { Text("Base64 Vault Key") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = keyText.trim().isNotEmpty(),
+                    onClick = {
+                        val raw = keyText.trim()
+                        showImportKeyDialog = false
+                        onImportVaultKey(raw)
+                    }
+                ) { Text("Import") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportKeyDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 

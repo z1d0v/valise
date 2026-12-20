@@ -564,6 +564,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sovereign-sync"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "hex",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -694,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "valise"
-version = "0.9.11"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -707,6 +724,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "sovereign-sync",
  "tempfile",
  "tokio",
  "tracing",

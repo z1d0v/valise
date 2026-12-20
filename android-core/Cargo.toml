@@ -1,0 +1,23 @@
+[package]
+name = "valise-uniffi"
+version = "0.10.0"
+edition = "2021"
+description = "UniFFI mobile bindings exposing Valise's shared Rust sync & zero-knowledge crypto engine to Android"
+
+[lib]
+name = "valise_uniffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+hex = "0.4"
+ring = "0.17"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "sync", "time"] }
+uniffi = { version = "0.28", features = ["cli"] }
+valise = { path = "../core" }

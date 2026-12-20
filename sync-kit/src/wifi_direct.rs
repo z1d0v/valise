@@ -4,6 +4,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use crate::mdns::list_local_ipv4_interfaces;
+use crate::MeshProfile;
 
 pub const WIFI_DIRECT_GO_IP: &str = "192.168.49.1";
 
@@ -24,10 +25,17 @@ pub struct WifiDirectStatus {
 pub struct WifiDirectManager {
     state: Arc<Mutex<WifiDirectStatus>>,
     sync_port: u16,
+    ssid_prefix: String,
+    pass_prefix: String,
+    conn_name: String,
 }
 
 impl WifiDirectManager {
     pub fn new(sync_port: u16) -> Self {
+        Self::with_profile(&MeshProfile::valise(), sync_port)
+    }
+
+    pub fn with_profile(profile: &MeshProfile, sync_port: u16) -> Self {
         Self {
             state: Arc::new(Mutex::new(WifiDirectStatus {
                 active: false,
@@ -37,6 +45,9 @@ impl WifiDirectManager {
                 ..Default::default()
             })),
             sync_port,
+            ssid_prefix: profile.wifi_direct_prefix.clone(),
+            pass_prefix: profile.wifi_direct_pass_prefix.clone(),
+            conn_name: format!("{}-Direct", profile.wifi_direct_prefix),
         }
     }
 
@@ -91,7 +102,13 @@ impl WifiDirectManager {
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            Err(anyhow!("{} {:?} failed: {} {}", program, args, stderr, stdout))
+            Err(anyhow!(
+                "{} {:?} failed: {} {}",
+                program,
+                args,
+                stderr,
+                stdout
+            ))
         }
     }
 
@@ -105,18 +122,14 @@ impl WifiDirectManager {
         format!("WIFI:T:WPA;S:{};P:{};;", esc(ssid), esc(pass))
     }
 
-    /// Starts a zero-router direct Wi-Fi link with automatic DHCP & QR code generation:
-    /// 1. Tries NetworkManager local-only direct Wi-Fi AP (gives Android instant DHCP + mDNS + scannable QR!).
-    /// 2. Falls back to raw `wpa_cli p2p_group_add` + WPS Push-Button if NetworkManager isn't managing Wi-Fi.
     pub fn start(&self, short_device_id: &str) -> Result<WifiDirectStatus> {
         let wifi_iface = Self::detect_wifi_interface()
             .ok_or_else(|| anyhow!("No Wi-Fi interface detected on this machine"))?;
 
         let short = &short_device_id[..short_device_id.len().min(6)];
-        let ssid = format!("Valise-{short}");
-        let pass = format!("VL-{short}-direct");
+        let ssid = format!("{}-{short}", self.ssid_prefix);
+        let pass = format!("{}-{short}-direct", self.pass_prefix);
 
-        // Primary: NetworkManager shared direct AP (auto-DHCP + works on 100% of Android phones via QR scan!)
         if Self::run_cmd(
             "nmcli",
             &[
@@ -126,7 +139,7 @@ impl WifiDirectManager {
                 "ifname",
                 &wifi_iface,
                 "con-name",
-                "Valise-Direct",
+                &self.conn_name,
                 "ssid",
                 &ssid,
                 "password",
@@ -159,10 +172,11 @@ impl WifiDirectManager {
             return Ok(st);
         }
 
-        // Fallback: Native wpa_cli Wi-Fi Direct P2P Group Owner
         let resp = Self::run_cmd("wpa_cli", &["-i", &wifi_iface, "p2p_group_add"])?;
         if !resp.contains("OK") {
-            return Err(anyhow!("Neither nmcli hotspot nor wpa_cli P2P succeeded: {resp}"));
+            return Err(anyhow!(
+                "Neither nmcli hotspot nor wpa_cli P2P succeeded: {resp}"
+            ));
         }
         std::thread::sleep(std::time::Duration::from_millis(800));
         let p2p_iface = Self::find_p2p_interface().unwrap_or_else(|| format!("p2p-{wifi_iface}-0"));
@@ -226,11 +240,12 @@ impl WifiDirectManager {
         if prev.active {
             if prev.mode == "wpa_p2p" {
                 if let Some(iface) = prev.interface {
-                    let _ = Self::run_cmd("wpa_cli", &["-i", &iface, "p2p_group_remove", &iface]);
+                    let _ =
+                        Self::run_cmd("wpa_cli", &["-i", &iface, "p2p_group_remove", &iface]);
                 }
             } else if prev.mode == "nmcli_direct" || prev.mode == "nmcli_hotspot" {
-                let _ = Self::run_cmd("nmcli", &["connection", "down", "Valise-Direct"]);
-                let _ = Self::run_cmd("nmcli", &["connection", "delete", "Valise-Direct"]);
+                let _ = Self::run_cmd("nmcli", &["connection", "down", &self.conn_name]);
+                let _ = Self::run_cmd("nmcli", &["connection", "delete", &self.conn_name]);
             }
         }
         let next = WifiDirectStatus {

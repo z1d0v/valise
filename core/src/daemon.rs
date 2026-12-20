@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Notify};
 
 use crate::api::run_api_server;
+use crate::blind::VaultKey;
 use crate::crypto::DeviceIdentity;
 use crate::mdns::{run_mdns_service, DiscoveredPeer, LocalAdvertiseInfo};
 use crate::scanner::{scan_folder, scan_folder_with_progress};
@@ -36,6 +37,9 @@ pub struct DaemonHandle {
     pub sync_port: u16,
     pub api_port: u16,
     pub api_token: String,
+    pub blind_anchor: bool,
+    pub vault_key: Arc<RwLock<Option<VaultKey>>>,
+    pub vault_key_path: PathBuf,
     pub db: StateDb,
     pub discovered: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     pub wifi_direct: WifiDirectManager,
@@ -138,6 +142,16 @@ impl DaemonHandle {
         sync_port: u16,
         api_port: u16,
     ) -> Result<Arc<Self>> {
+        Self::new_with_mode(data_dir, device_name, sync_port, api_port, false)
+    }
+
+    pub fn new_with_mode(
+        data_dir: &PathBuf,
+        device_name: String,
+        sync_port: u16,
+        api_port: u16,
+        blind_anchor: bool,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
         let id_path = data_dir.join("identity.key");
         let identity = Arc::new(DeviceIdentity::load_or_generate(&id_path)?);
@@ -147,6 +161,13 @@ impl DaemonHandle {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600));
         }
+        let vault_key_path = data_dir.join("vault.key");
+        let vault_key = if blind_anchor {
+            // Zero-Knowledge Blind Anchor NEVER creates, loads, or stores a VaultKey!
+            None
+        } else {
+            Some(VaultKey::load_or_generate(&vault_key_path)?)
+        };
         let db = StateDb::open(&data_dir.join("state.db"))?;
 
         // Zero-setup unified Drive: ensure default "vault" folder exists automatically
@@ -169,6 +190,9 @@ impl DaemonHandle {
             sync_port,
             api_port,
             api_token,
+            blind_anchor,
+            vault_key: Arc::new(RwLock::new(vault_key)),
+            vault_key_path,
             db,
             discovered: Arc::new(RwLock::new(HashMap::new())),
             wifi_direct: WifiDirectManager::new(sync_port),
@@ -523,7 +547,20 @@ impl DaemonHandle {
         Ok(())
     }
 
+    pub fn vault_key_fingerprint(&self) -> Option<String> {
+        if self.blind_anchor {
+            return None;
+        }
+        self.vault_key
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|k| k.fingerprint()))
+    }
+
     pub fn rescan_all_folders(&self) {
+        if self.blind_anchor {
+            return;
+        }
         self.rescan_all_folders_with_progress(false);
     }
 
@@ -582,6 +619,18 @@ impl DaemonHandle {
             progress: Some(session_prog.handle()),
             peer_locks: Some(self.peer_locks.clone()),
             fs_commit_lock: Some(self.fs_commit_lock.clone()),
+            local_blind_anchor: self.blind_anchor,
+            vault_key: if self.blind_anchor {
+                None
+            } else {
+                Some(self.vault_key.clone())
+            },
+            vault_key_path: if self.blind_anchor {
+                None
+            } else {
+                Some(self.vault_key_path.clone())
+            },
+            ..Default::default()
         };
         tokio::select! {
             r = sync_with_peer_with_options(
@@ -724,6 +773,18 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
                     progress: Some(session_prog.handle()),
                     peer_locks: Some(d.peer_locks.clone()),
                     fs_commit_lock: Some(d.fs_commit_lock.clone()),
+                    local_blind_anchor: d.blind_anchor,
+                    vault_key: if d.blind_anchor {
+                        None
+                    } else {
+                        Some(d.vault_key.clone())
+                    },
+                    vault_key_path: if d.blind_anchor {
+                        None
+                    } else {
+                        Some(d.vault_key_path.clone())
+                    },
+                    ..Default::default()
                 };
                 let res = tokio::select! {
                     r = handle_incoming_session_with_options(
@@ -789,24 +850,27 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
     }
 
     // 3. Real-time Linux inotify watcher -> triggers instant rescan & push within ~400ms!
+    //    (Skipped on Blind Anchors since they store only opaque encrypted chunks.)
     let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<()>();
     if let Ok(mut guard) = daemon.relay_tx.write() {
         *guard = Some(watch_tx.clone());
     }
-    let watch_daemon = daemon.clone();
-    spawn_folder_watcher(
-        Arc::new(move || {
-            watch_daemon
-                .db
-                .list_folders()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|f| f.enabled)
-                .map(|f| PathBuf::from(f.local_path))
-                .collect()
-        }),
-        watch_tx,
-    );
+    if !daemon.blind_anchor {
+        let watch_daemon = daemon.clone();
+        spawn_folder_watcher(
+            Arc::new(move || {
+                watch_daemon
+                    .db
+                    .list_folders()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|f| f.enabled)
+                    .map(|f| PathBuf::from(f.local_path))
+                    .collect()
+            }),
+            watch_tx,
+        );
+    }
 
     let sync_daemon = daemon.clone();
     tokio::spawn(async move {

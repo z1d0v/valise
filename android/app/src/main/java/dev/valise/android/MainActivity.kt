@@ -105,7 +105,8 @@ import dev.valise.android.sync.DriveBrowserItem
 import dev.valise.android.sync.FolderConfig
 import dev.valise.android.sync.LocalStorageExporter
 import dev.valise.android.sync.PendingPair
-import dev.valise.android.sync.SqliteVaultStore
+import dev.valise.android.sync.RustCoreBridge
+import dev.valise.android.sync.RustVaultStore
 import dev.valise.android.sync.SyncEngine
 import dev.valise.android.sync.SyncEventRecord
 import dev.valise.android.sync.SyncResult
@@ -176,33 +177,18 @@ class MainActivity : ComponentActivity() {
 
         LocalStorageExporter.clearOpenTempCache(this)
         handleIncomingShareIntent(intent)
-        val dataDir = File(filesDir, "valise")
         vaultDir = File(filesDir, "vault").apply { mkdirs() }
-        identity = DeviceIdentity.loadOrGenerateHardwareBacked(dataDir)
-        fileCrypto = EncryptedFileStore.loadOrCreateHardwareBacked(dataDir)
-        store = SqliteVaultStore.getInstance(applicationContext, fileCrypto)
+        val (nativeEngine, devIdentity, encStore) = RustCoreBridge.openForApp(applicationContext)
+        identity = devIdentity
+        fileCrypto = encStore
+        store = RustVaultStore(nativeEngine, vaultDir)
 
         val prefs = getSharedPreferences("valise_prefs", MODE_PRIVATE)
         if (prefs.getBoolean("app_lock_enabled", false)) {
             lockedState.value = true
         }
 
-        // Always enforce the unified self-contained private Drive ("vault") path — never external storage
-        val existingVault = store.listFolders().firstOrNull { it.folderId == DEFAULT_VAULT_ID }
-        if (existingVault == null || existingVault.localPath != vaultDir.absolutePath) {
-            store.upsertFolder(
-                FolderConfig(
-                    folderId = DEFAULT_VAULT_ID,
-                    label = existingVault?.label ?: "Vault",
-                    localPath = vaultDir.absolutePath,
-                    enabled = existingVault?.enabled ?: true,
-                    syncMode = existingVault?.syncMode ?: "send_receive"
-                )
-            )
-        }
-
-        val devName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
-        syncEngine = SyncEngine(identity, devName, store, fileCrypto, opaqueBlobMode = true)
+        syncEngine = SyncEngine(nativeEngine, vaultDir, fileCrypto, File(cacheDir, "import_tmp"))
         discovery = LanDiscoveryManager(this, identity.deviceId)
         wifiDirect = WifiDirectController(this)
 
@@ -492,6 +478,7 @@ private fun ValiseApp(
     var cachedCount by remember { mutableIntStateOf(0) }
     var cachedBytes by remember { mutableLongStateOf(0L) }
     var pinnedCount by remember { mutableIntStateOf(0) }
+    var vaultKeyFingerprint by remember { mutableStateOf<String?>(null) }
     var initialLoaded by remember { mutableStateOf(false) }
     var refreshSeq by remember { mutableIntStateOf(0) }
     var syncing by remember { mutableStateOf(false) }
@@ -598,7 +585,8 @@ private fun ValiseApp(
                 }
                 val (cCount, cBytes) = syncEngine.cachedStorageSummary()
                 val pCount = store.listPinnedPaths().size
-                listOf(items, peers, pending, evs, dirsWithCached, activeFiles.size, cCount, cBytes, pCount)
+                val vkFp = syncEngine.vaultKeyFingerprint()
+                listOf(items, peers, pending, evs, dirsWithCached, activeFiles.size, cCount, cBytes, pCount, vkFp)
             }
             if (seq == refreshSeq) {
                 @Suppress("UNCHECKED_CAST")
@@ -615,6 +603,7 @@ private fun ValiseApp(
                 cachedCount = snap[6] as Int
                 cachedBytes = snap[7] as Long
                 pinnedCount = snap[8] as Int
+                vaultKeyFingerprint = snap[9] as String?
                 initialLoaded = true
             }
         }
@@ -716,9 +705,15 @@ private fun ValiseApp(
         val msg = err.message?.lowercase().orEmpty()
         return msg.contains("failed to connect") ||
             msg.contains("connect timed out") ||
+            msg.contains("connection timed out") ||
             msg.contains("connection refused") ||
             msg.contains("network is unreachable") ||
-            msg.contains("host is unreachable")
+            msg.contains("host is unreachable") ||
+            msg.contains("no route to host") ||
+            msg.contains("os error 101") ||
+            msg.contains("os error 110") ||
+            msg.contains("os error 111") ||
+            msg.contains("os error 113")
     }
 
     fun syncAllReachable(silent: Boolean = false) {
@@ -1897,6 +1892,17 @@ private fun ValiseApp(
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis
                                                         )
+                                                        if (tp.isBlindAnchor) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .clip(RoundedCornerShape(6.dp))
+                                                                    .background(Accent.copy(alpha = 0.16f))
+                                                                    .border(0.8.dp, Accent.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                                            ) {
+                                                                Text("Blind Anchor", color = AccentHi, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                                            }
+                                                        }
                                                         if (live != null) {
                                                             Box(
                                                                 modifier = Modifier
@@ -2773,6 +2779,7 @@ private fun ValiseApp(
             },
             hardwareIdentity = identity.hardwareBacked,
             hardwareStorage = fileCrypto.hardwareBacked,
+            vaultKeyFingerprint = vaultKeyFingerprint,
             events = events,
             onClearUnpinnedCache = {
                 scope.launch {
@@ -2780,6 +2787,27 @@ private fun ValiseApp(
                     refreshUi()
                     showToast("Cleared $freed unpinned cached ${if (freed == 1) "file" else "files"}")
                 }
+            },
+            onWipeAllCacheAndPins = {
+                scope.launch {
+                    val freed = withContext(Dispatchers.IO) { syncEngine.wipeAllCacheAndPins() }
+                    ThumbnailCache.clear()
+                    refreshUi()
+                    showToast("Wiped $freed local ${if (freed == 1) "file" else "files"} and all pins")
+                }
+            },
+            onImportVaultKey = { b64 ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching { syncEngine.importVaultKeyBase64(b64) }
+                    }
+                    refreshUi()
+                    res.onSuccess { fp -> showToast("Vault Key imported ($fp)") }
+                        .onFailure { err -> showToast("Invalid Vault Key: ${err.message}") }
+                }
+            },
+            onCopyVaultKeyFingerprint = { fp ->
+                showToast("Copied Vault Key fingerprint $fp")
             },
             onDismiss = { showSettingsSheet = false }
         )

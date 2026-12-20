@@ -40,6 +40,12 @@ class EncryptedFileStore private constructor(
 ) {
     private val rng = SecureRandom()
 
+    /**
+     * Exposes the 32-byte hardware-unwrapped DEK purely in RAM so the native Rust UniFFI
+     * sync core writes byte-identical VLS4 encrypted blobs (`blobs/<sha256>.vls`).
+     */
+    internal fun exportDekBytes(): ByteArray = dek.encoded.copyOf()
+
     companion object {
         private val MAGIC_VLS1 = byteArrayOf('V'.code.toByte(), 'L'.code.toByte(), 'S'.code.toByte(), '1'.code.toByte())
         private val MAGIC_VLS2 = byteArrayOf('V'.code.toByte(), 'L'.code.toByte(), 'S'.code.toByte(), '2'.code.toByte())

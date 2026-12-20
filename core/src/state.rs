@@ -1,72 +1,14 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::chunker::ChunkMeta;
-use crate::protocol::{FileEntryWire, VersionVector};
-
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VvOrdering {
-    Equal,
-    LocalDominates,
-    RemoteDominates,
-    Concurrent,
-}
-
-pub fn compare_vv(local: &VersionVector, remote: &VersionVector) -> VvOrdering {
-    let mut local_gt = false;
-    let mut remote_gt = false;
-
-    for (k, &lv) in local {
-        let rv = remote.get(k).copied().unwrap_or(0);
-        if lv > rv {
-            local_gt = true;
-        } else if rv > lv {
-            remote_gt = true;
-        }
-    }
-    for (k, &rv) in remote {
-        if !local.contains_key(k) && rv > 0 {
-            remote_gt = true;
-        }
-    }
-
-    match (local_gt, remote_gt) {
-        (false, false) => VvOrdering::Equal,
-        (true, false) => VvOrdering::LocalDominates,
-        (false, true) => VvOrdering::RemoteDominates,
-        (true, true) => VvOrdering::Concurrent,
-    }
-}
-
-pub fn merge_vv(a: &VersionVector, b: &VersionVector) -> VersionVector {
-    let mut out = a.clone();
-    for (k, &v) in b {
-        let e = out.entry(k.clone()).or_insert(0);
-        if v > *e {
-            *e = v;
-        }
-    }
-    out
-}
-
-pub fn increment_vv(v: &VersionVector, device_id: &str) -> VersionVector {
-    let mut out = v.clone();
-    let e = out.entry(device_id.to_string()).or_insert(0);
-    *e += 1;
-    out
-}
+use crate::protocol::{BlindChunkHashWire, BlindEntryWire, FileEntryWire, VersionVector};
+pub use sovereign_sync::now_ms;
+pub use sovereign_sync::vv::{compare_vv, increment_vv, merge_vv, VvOrdering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderRecord {
@@ -88,6 +30,33 @@ pub struct TrustedPeer {
     pub last_seen: i64,
     pub last_addr: Option<String>,
     pub allowed_folders: Vec<String>, // empty = all enabled folders
+    #[serde(default)]
+    pub is_blind_anchor: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlindEntryRecord {
+    pub folder_id: String,
+    pub blind_id: String,
+    pub enc_meta_b64: String,
+    pub enc_chunks_b64: String,
+    pub enc_chunk_hashes: Vec<BlindChunkHashWire>,
+    pub deleted: bool,
+    pub version: VersionVector,
+    pub modified_by: String,
+    pub updated_at: i64,
+}
+
+impl BlindEntryRecord {
+    pub fn to_wire(&self) -> BlindEntryWire {
+        BlindEntryWire {
+            blind_id: self.blind_id.clone(),
+            enc_meta_b64: self.enc_meta_b64.clone(),
+            deleted: self.deleted,
+            version: self.version.clone(),
+            modified_by: self.modified_by.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,8 +195,31 @@ impl StateDb {
                 peer_id TEXT NOT NULL,
                 message TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS blind_entries (
+                folder_id TEXT NOT NULL,
+                blind_id TEXT NOT NULL,
+                enc_meta_b64 TEXT NOT NULL,
+                enc_chunks_b64 TEXT NOT NULL DEFAULT '',
+                enc_chunk_hashes_json TEXT NOT NULL DEFAULT '[]',
+                deleted INTEGER NOT NULL DEFAULT 0,
+                version_json TEXT NOT NULL,
+                modified_by TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (folder_id, blind_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_blind_folder ON blind_entries(folder_id);
+
+            CREATE TABLE IF NOT EXISTS pinned_paths (
+                rel_path TEXT PRIMARY KEY
+            );
             ",
         )?;
+        // Non-destructive migration for existing v0.9.x databases
+        let _ = conn.execute(
+            "ALTER TABLE trusted_peers ADD COLUMN is_blind_anchor INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -312,14 +304,15 @@ impl StateDb {
         let conn = self.conn.lock().unwrap();
         let folders_json = serde_json::to_string(&peer.allowed_folders)?;
         conn.execute(
-            "INSERT INTO trusted_peers (device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO trusted_peers (device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json, is_blind_anchor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(device_id) DO UPDATE SET
                device_name = excluded.device_name,
                identity_pub_b64 = excluded.identity_pub_b64,
                last_seen = excluded.last_seen,
                last_addr = COALESCE(excluded.last_addr, trusted_peers.last_addr),
-               allowed_folders_json = excluded.allowed_folders_json",
+               allowed_folders_json = excluded.allowed_folders_json,
+               is_blind_anchor = excluded.is_blind_anchor",
             params![
                 peer.device_id,
                 peer.device_name,
@@ -327,7 +320,8 @@ impl StateDb {
                 peer.paired_at,
                 peer.last_seen,
                 peer.last_addr,
-                folders_json
+                folders_json,
+                peer.is_blind_anchor as i32
             ],
         )?;
         conn.execute(
@@ -337,10 +331,19 @@ impl StateDb {
         Ok(())
     }
 
+    pub fn set_peer_blind_anchor(&self, device_id: &str, is_blind: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE trusted_peers SET is_blind_anchor = ?1 WHERE device_id = ?2",
+            params![is_blind as i32, device_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_trusted_peer(&self, device_id: &str) -> Result<Option<TrustedPeer>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json
+            "SELECT device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json, is_blind_anchor
              FROM trusted_peers WHERE device_id = ?1",
             params![device_id],
             |row| {
@@ -354,6 +357,7 @@ impl StateDb {
                     last_seen: row.get(4)?,
                     last_addr: row.get(5)?,
                     allowed_folders,
+                    is_blind_anchor: row.get::<_, i32>(7).unwrap_or(0) != 0,
                 })
             },
         )
@@ -364,7 +368,7 @@ impl StateDb {
     pub fn list_trusted_peers(&self) -> Result<Vec<TrustedPeer>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json
+            "SELECT device_id, device_name, identity_pub_b64, paired_at, last_seen, last_addr, allowed_folders_json, is_blind_anchor
              FROM trusted_peers ORDER BY device_name",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -378,6 +382,7 @@ impl StateDb {
                 last_seen: row.get(4)?,
                 last_addr: row.get(5)?,
                 allowed_folders,
+                is_blind_anchor: row.get::<_, i32>(7).unwrap_or(0) != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -473,6 +478,7 @@ impl StateDb {
             last_seen: now,
             last_addr: Some(p.remote_addr),
             allowed_folders: Vec::new(),
+            is_blind_anchor: false,
         };
         self.upsert_trusted_peer(&tp)?;
         Ok(Some(tp))
@@ -677,6 +683,183 @@ impl StateDb {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    // === Zero-Knowledge Blind Anchor Store ===
+
+    pub fn upsert_blind_entry(&self, rec: &BlindEntryRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let hashes_json = serde_json::to_string(&rec.enc_chunk_hashes)?;
+        let version_json = serde_json::to_string(&rec.version)?;
+        conn.execute(
+            "INSERT INTO blind_entries (folder_id, blind_id, enc_meta_b64, enc_chunks_b64, enc_chunk_hashes_json, deleted, version_json, modified_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(folder_id, blind_id) DO UPDATE SET
+               enc_meta_b64 = excluded.enc_meta_b64,
+               enc_chunks_b64 = excluded.enc_chunks_b64,
+               enc_chunk_hashes_json = excluded.enc_chunk_hashes_json,
+               deleted = excluded.deleted,
+               version_json = excluded.version_json,
+               modified_by = excluded.modified_by,
+               updated_at = excluded.updated_at",
+            params![
+                rec.folder_id,
+                rec.blind_id,
+                rec.enc_meta_b64,
+                rec.enc_chunks_b64,
+                hashes_json,
+                rec.deleted as i32,
+                version_json,
+                rec.modified_by,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_blind_entries_meta(&self, folder_id: &str) -> Result<Vec<BlindEntryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, blind_id, enc_meta_b64, deleted, version_json, modified_by, updated_at
+             FROM blind_entries WHERE folder_id = ?1 ORDER BY blind_id",
+        )?;
+        let rows = stmt.query_map(params![folder_id], |row| {
+            let version_json: String = row.get(4)?;
+            Ok(BlindEntryRecord {
+                folder_id: row.get(0)?,
+                blind_id: row.get(1)?,
+                enc_meta_b64: row.get(2)?,
+                enc_chunks_b64: String::new(),
+                enc_chunk_hashes: Vec::new(),
+                deleted: row.get::<_, i32>(3)? != 0,
+                version: serde_json::from_str(&version_json).unwrap_or_default(),
+                modified_by: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_blind_entry(
+        &self,
+        folder_id: &str,
+        blind_id: &str,
+    ) -> Result<Option<BlindEntryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT folder_id, blind_id, enc_meta_b64, enc_chunks_b64, enc_chunk_hashes_json, deleted, version_json, modified_by, updated_at
+             FROM blind_entries WHERE folder_id = ?1 AND blind_id = ?2",
+            params![folder_id, blind_id],
+            |row| {
+                let hashes_json: String = row.get(4)?;
+                let version_json: String = row.get(6)?;
+                Ok(BlindEntryRecord {
+                    folder_id: row.get(0)?,
+                    blind_id: row.get(1)?,
+                    enc_meta_b64: row.get(2)?,
+                    enc_chunks_b64: row.get(3)?,
+                    enc_chunk_hashes: serde_json::from_str(&hashes_json).unwrap_or_default(),
+                    deleted: row.get::<_, i32>(5)? != 0,
+                    version: serde_json::from_str(&version_json).unwrap_or_default(),
+                    modified_by: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn update_blind_entry_version(
+        &self,
+        folder_id: &str,
+        blind_id: &str,
+        version: &VersionVector,
+        modified_by: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let version_json = serde_json::to_string(version)?;
+        conn.execute(
+            "UPDATE blind_entries SET version_json = ?1, modified_by = ?2, updated_at = ?3
+             WHERE folder_id = ?4 AND blind_id = ?5",
+            params![version_json, modified_by, now_ms(), folder_id, blind_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn all_live_blind_chunk_hashes(&self, folder_id: &str) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT enc_chunk_hashes_json FROM blind_entries WHERE folder_id = ?1 AND deleted = 0",
+        )?;
+        let rows = stmt.query_map(params![folder_id], |row| row.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            let j = r?;
+            if let Ok(list) = serde_json::from_str::<Vec<BlindChunkHashWire>>(&j) {
+                for c in list {
+                    set.insert(c.hash);
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    // === Mobile Selective Pinned Paths ===
+
+    pub fn set_pinned_path(&self, rel_path: &str, pinned: bool) -> Result<()> {
+        let clean = rel_path.trim_matches('/');
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        if pinned {
+            conn.execute(
+                "INSERT OR IGNORE INTO pinned_paths (rel_path) VALUES (?1)",
+                params![clean],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM pinned_paths WHERE rel_path = ?1",
+                params![clean],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_pinned_paths(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT rel_path FROM pinned_paths")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            set.insert(r?);
+        }
+        Ok(set)
+    }
+
+    pub fn clear_all_pins(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM pinned_paths", [])?;
+        Ok(())
+    }
+
+    pub fn is_path_pinned(&self, rel_path: &str) -> bool {
+        let clean = rel_path.trim_matches('/');
+        if clean.is_empty() {
+            return false;
+        }
+        let Ok(pins) = self.list_pinned_paths() else {
+            return false;
+        };
+        if pins.contains(clean) {
+            return true;
+        }
+        pins.iter().any(|p| clean.starts_with(&format!("{p}/")))
     }
 }
 

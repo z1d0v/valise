@@ -6,24 +6,36 @@ use ring::digest::{self, SHA256};
 use ring::hkdf::{self, HKDF_SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{
-    EcdsaKeyPair, KeyPair, UnparsedPublicKey as SigUnparsedPublicKey,
-    ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
+    EcdsaKeyPair, KeyPair, UnparsedPublicKey as SigUnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
+    ECDSA_P256_SHA256_FIXED_SIGNING,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::PROTOCOL_VERSION;
+use crate::MeshProfile;
 
 /// Maximum plaintext or ciphertext frame size (8 MiB).
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const FRAME_TYPE_CONTROL: u8 = 0x01;
 pub const FRAME_TYPE_BLOCK: u8 = 0x02;
 
+/// Callback trait allowing non-extractable hardware-backed P-256 keys (e.g. Android StrongBox/TEE
+/// or macOS Secure Enclave) to sign handshake transcripts without exporting private key material.
+pub trait ExternalP256Signer: Send + Sync {
+    fn sign_p1363(&self, message: &[u8]) -> Result<Vec<u8>>;
+}
+
+enum IdentitySigner {
+    LocalPkcs8(Vec<u8>),
+    External(Arc<dyn ExternalP256Signer>),
+}
+
 pub struct DeviceIdentity {
-    pkcs8_bytes: Vec<u8>,
+    signer: IdentitySigner,
     pub public_key: Vec<u8>, // 65-byte uncompressed SEC1 P-256 point (0x04 || X || Y)
     pub device_id: String,   // 32 lowercase hex chars = first 16 bytes of SHA-256(public_key)
 }
@@ -33,6 +45,11 @@ impl DeviceIdentity {
         if path.exists() {
             let bytes = fs::read(path)
                 .with_context(|| format!("failed reading identity key at {}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
             Self::from_pkcs8(bytes)
         } else {
             let rng = SystemRandom::new();
@@ -65,11 +82,33 @@ impl DeviceIdentity {
             .map_err(|_| anyhow!("invalid PKCS#8 ECDSA P-256 identity key"))?;
         let public_key = kp.public_key().as_ref().to_vec();
         if public_key.len() != 65 || public_key[0] != 0x04 {
-            bail!("unexpected P-256 public key format (len={})", public_key.len());
+            bail!(
+                "unexpected P-256 public key format (len={})",
+                public_key.len()
+            );
         }
         let device_id = derive_device_id(&public_key);
         Ok(Self {
-            pkcs8_bytes,
+            signer: IdentitySigner::LocalPkcs8(pkcs8_bytes),
+            public_key,
+            device_id,
+        })
+    }
+
+    /// Construct an identity backed by an external hardware signer (e.g. AndroidKeyStore TEE/StrongBox).
+    pub fn from_external_signer(
+        public_key: Vec<u8>,
+        signer: Arc<dyn ExternalP256Signer>,
+    ) -> Result<Self> {
+        if public_key.len() != 65 || public_key[0] != 0x04 {
+            bail!(
+                "unexpected uncompressed P-256 public key (len={})",
+                public_key.len()
+            );
+        }
+        let device_id = derive_device_id(&public_key);
+        Ok(Self {
+            signer: IdentitySigner::External(signer),
             public_key,
             device_id,
         })
@@ -80,13 +119,31 @@ impl DeviceIdentity {
     }
 
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let rng = SystemRandom::new();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &self.pkcs8_bytes, &rng)
-            .map_err(|_| anyhow!("failed loading keypair for signing"))?;
-        let sig = kp
-            .sign(&rng, message)
-            .map_err(|_| anyhow!("ECDSA signing failed"))?;
-        Ok(sig.as_ref().to_vec())
+        match &self.signer {
+            IdentitySigner::LocalPkcs8(pkcs8_bytes) => {
+                let rng = SystemRandom::new();
+                let kp = EcdsaKeyPair::from_pkcs8(
+                    &ECDSA_P256_SHA256_FIXED_SIGNING,
+                    pkcs8_bytes,
+                    &rng,
+                )
+                .map_err(|_| anyhow!("failed loading keypair for signing"))?;
+                let sig = kp
+                    .sign(&rng, message)
+                    .map_err(|_| anyhow!("ECDSA signing failed"))?;
+                Ok(sig.as_ref().to_vec())
+            }
+            IdentitySigner::External(ext) => {
+                let sig = ext.sign_p1363(message)?;
+                if sig.len() != 64 {
+                    bail!(
+                        "external hardware signer returned invalid P1363 signature length: {}",
+                        sig.len()
+                    );
+                }
+                Ok(sig)
+            }
+        }
     }
 }
 
@@ -241,13 +298,14 @@ async fn read_plain_json<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -
 }
 
 fn compute_ephemeral_transcript(
+    protocol_tag: &str,
     c_eph_pub: &[u8],
     c_nonce: &[u8],
     s_eph_pub: &[u8],
     s_nonce: &[u8],
 ) -> [u8; 32] {
     let mut ctx = digest::Context::new(&SHA256);
-    ctx.update(b"valise-v2");
+    ctx.update(protocol_tag.as_bytes());
     for part in [c_eph_pub, c_nonce, s_eph_pub, s_nonce] {
         ctx.update(&(part.len() as u32).to_be_bytes());
         ctx.update(part);
@@ -258,9 +316,15 @@ fn compute_ephemeral_transcript(
     out
 }
 
-fn compute_sas_code(eph_transcript: &[u8; 32], c_id_pub: &[u8], s_id_pub: &[u8]) -> String {
+fn compute_sas_code(
+    protocol_tag: &str,
+    eph_transcript: &[u8; 32],
+    c_id_pub: &[u8],
+    s_id_pub: &[u8],
+) -> String {
     let mut ctx = digest::Context::new(&SHA256);
-    ctx.update(b"valise-v2-sas");
+    let label = format!("{protocol_tag}-sas");
+    ctx.update(label.as_bytes());
     ctx.update(eph_transcript);
     ctx.update(&(c_id_pub.len() as u32).to_be_bytes());
     ctx.update(c_id_pub);
@@ -280,6 +344,7 @@ impl hkdf::KeyType for KeyLen {
 }
 
 fn derive_session_keys(
+    protocol_tag: &str,
     shared_secret: &[u8],
     eph_transcript: &[u8; 32],
 ) -> Result<([u8; 32], [u8; 32])> {
@@ -288,13 +353,15 @@ fn derive_session_keys(
 
     let mut c2s = [0u8; 32];
     let mut s2c = [0u8; 32];
+    let c2s_label = format!("{protocol_tag}-c2s-key");
+    let s2c_label = format!("{protocol_tag}-s2c-key");
 
-    prk.expand(&[b"valise-v2-c2s-key"], KeyLen(32))
+    prk.expand(&[c2s_label.as_bytes()], KeyLen(32))
         .map_err(|_| anyhow!("hkdf expand c2s failed"))?
         .fill(&mut c2s)
         .map_err(|_| anyhow!("hkdf fill c2s failed"))?;
 
-    prk.expand(&[b"valise-v2-s2c-key"], KeyLen(32))
+    prk.expand(&[s2c_label.as_bytes()], KeyLen(32))
         .map_err(|_| anyhow!("hkdf expand s2c failed"))?
         .fill(&mut s2c)
         .map_err(|_| anyhow!("hkdf fill s2c failed"))?;
@@ -309,13 +376,12 @@ fn build_auth_payload(role_tag: &[u8], eph_transcript: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-/// Client-side Noise-style authenticated ECDH+ECDSA handshake.
-/// Only ephemeral pubkey + nonce travel in cleartext; device_id, device_name,
-/// identity public key, and ECDSA signature are sent encrypted inside AES-256-GCM.
-pub async fn handshake_client(
+/// Client-side Noise-style authenticated ECDH+ECDSA handshake parameterized by [`MeshProfile`].
+pub async fn handshake_client_with_profile(
     mut stream: TcpStream,
     identity: &DeviceIdentity,
     device_name: &str,
+    profile: &MeshProfile,
 ) -> Result<(EncryptedStream, PeerHandshakeInfo)> {
     let rng = SystemRandom::new();
     let eph_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng)
@@ -328,20 +394,18 @@ pub async fn handshake_client(
     let mut nonce = [0u8; 32];
     rng.fill(&mut nonce).map_err(|_| anyhow!("CSPRNG failed"))?;
 
-    // Flight 1 (cleartext: ephemeral only — zero identity leakage!)
     write_plain_json(
         &mut stream,
         &EphHelloPacket {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: profile.protocol_version,
             ephemeral_pub: B64.encode(&eph_pub),
             nonce: B64.encode(nonce),
         },
     )
     .await?;
 
-    // Flight 2 (cleartext: server ephemeral only)
     let server_eph: EphHelloPacket = read_plain_json(&mut stream).await?;
-    if server_eph.protocol_version != PROTOCOL_VERSION {
+    if server_eph.protocol_version != profile.protocol_version {
         bail!(
             "unsupported peer protocol version: {}",
             server_eph.protocol_version
@@ -350,7 +414,13 @@ pub async fn handshake_client(
     let s_eph_pub = B64.decode(&server_eph.ephemeral_pub)?;
     let s_nonce = B64.decode(&server_eph.nonce)?;
 
-    let eph_transcript = compute_ephemeral_transcript(&eph_pub, &nonce, &s_eph_pub, &s_nonce);
+    let eph_transcript = compute_ephemeral_transcript(
+        &profile.protocol_tag,
+        &eph_pub,
+        &nonce,
+        &s_eph_pub,
+        &s_nonce,
+    );
     let shared_secret = agreement::agree_ephemeral(
         eph_priv,
         &UnparsedPublicKey::new(&ECDH_P256, &s_eph_pub),
@@ -358,7 +428,8 @@ pub async fn handshake_client(
     )
     .map_err(|_| anyhow!("ECDH key agreement failed"))??;
 
-    let (c2s_bytes, s2c_bytes) = derive_session_keys(&shared_secret, &eph_transcript)?;
+    let (c2s_bytes, s2c_bytes) =
+        derive_session_keys(&profile.protocol_tag, &shared_secret, &eph_transcript)?;
     let tx_key = LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, &c2s_bytes).map_err(|_| anyhow!("invalid c2s key"))?,
     );
@@ -374,8 +445,10 @@ pub async fn handshake_client(
         rx_seq: 0,
     };
 
-    // Flight 3 (ENCRYPTED): Client identity + ECDSA signature
-    let c_sig = identity.sign(&build_auth_payload(b"valise-v2-client-auth", &eph_transcript))?;
+    let c_auth_tag = format!("{}-client-auth", profile.protocol_tag);
+    let s_auth_tag = format!("{}-server-auth", profile.protocol_tag);
+
+    let c_sig = identity.sign(&build_auth_payload(c_auth_tag.as_bytes(), &eph_transcript))?;
     let c_auth_bytes = serde_json::to_vec(&IdentityAuthPacket {
         device_id: identity.device_id.clone(),
         device_name: device_name.to_string(),
@@ -384,7 +457,6 @@ pub async fn handshake_client(
     })?;
     enc.write_frame(FRAME_TYPE_CONTROL, &c_auth_bytes).await?;
 
-    // Flight 4 (ENCRYPTED): Server identity + ECDSA signature
     let (ft, body) = enc.read_frame().await?;
     if ft != FRAME_TYPE_CONTROL {
         bail!("expected control frame for ServerAuth");
@@ -397,11 +469,16 @@ pub async fn handshake_client(
     let s_sig = B64.decode(&s_auth.signature)?;
     verify_p256_signature(
         &s_id_pub,
-        &build_auth_payload(b"valise-v2-server-auth", &eph_transcript),
+        &build_auth_payload(s_auth_tag.as_bytes(), &eph_transcript),
         &s_sig,
     )?;
 
-    let sas_code = compute_sas_code(&eph_transcript, &identity.public_key, &s_id_pub);
+    let sas_code = compute_sas_code(
+        &profile.protocol_tag,
+        &eph_transcript,
+        &identity.public_key,
+        &s_id_pub,
+    );
     Ok((
         enc,
         PeerHandshakeInfo {
@@ -413,15 +490,15 @@ pub async fn handshake_client(
     ))
 }
 
-/// Server-side Noise-style authenticated ECDH+ECDSA handshake.
-pub async fn handshake_server(
+/// Server-side Noise-style authenticated ECDH+ECDSA handshake parameterized by [`MeshProfile`].
+pub async fn handshake_server_with_profile(
     mut stream: TcpStream,
     identity: &DeviceIdentity,
     device_name: &str,
+    profile: &MeshProfile,
 ) -> Result<(EncryptedStream, PeerHandshakeInfo)> {
-    // Flight 1 (cleartext: client ephemeral only)
     let client_eph: EphHelloPacket = read_plain_json(&mut stream).await?;
-    if client_eph.protocol_version != PROTOCOL_VERSION {
+    if client_eph.protocol_version != profile.protocol_version {
         bail!(
             "unsupported client protocol version: {}",
             client_eph.protocol_version
@@ -441,18 +518,23 @@ pub async fn handshake_server(
     let mut nonce = [0u8; 32];
     rng.fill(&mut nonce).map_err(|_| anyhow!("CSPRNG failed"))?;
 
-    // Flight 2 (cleartext: server ephemeral only)
     write_plain_json(
         &mut stream,
         &EphHelloPacket {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: profile.protocol_version,
             ephemeral_pub: B64.encode(&eph_pub),
             nonce: B64.encode(nonce),
         },
     )
     .await?;
 
-    let eph_transcript = compute_ephemeral_transcript(&c_eph_pub, &c_nonce, &eph_pub, &nonce);
+    let eph_transcript = compute_ephemeral_transcript(
+        &profile.protocol_tag,
+        &c_eph_pub,
+        &c_nonce,
+        &eph_pub,
+        &nonce,
+    );
     let shared_secret = agreement::agree_ephemeral(
         eph_priv,
         &UnparsedPublicKey::new(&ECDH_P256, &c_eph_pub),
@@ -460,7 +542,8 @@ pub async fn handshake_server(
     )
     .map_err(|_| anyhow!("ECDH key agreement failed"))??;
 
-    let (c2s_bytes, s2c_bytes) = derive_session_keys(&shared_secret, &eph_transcript)?;
+    let (c2s_bytes, s2c_bytes) =
+        derive_session_keys(&profile.protocol_tag, &shared_secret, &eph_transcript)?;
     let tx_key = LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, &s2c_bytes).map_err(|_| anyhow!("invalid s2c key"))?,
     );
@@ -476,7 +559,9 @@ pub async fn handshake_server(
         rx_seq: 0,
     };
 
-    // Flight 3 (ENCRYPTED): Receive & verify Client identity + signature
+    let c_auth_tag = format!("{}-client-auth", profile.protocol_tag);
+    let s_auth_tag = format!("{}-server-auth", profile.protocol_tag);
+
     let (ft, body) = enc.read_frame().await?;
     if ft != FRAME_TYPE_CONTROL {
         bail!("expected control frame for ClientAuth");
@@ -489,12 +574,11 @@ pub async fn handshake_server(
     let c_sig = B64.decode(&c_auth.signature)?;
     verify_p256_signature(
         &c_id_pub,
-        &build_auth_payload(b"valise-v2-client-auth", &eph_transcript),
+        &build_auth_payload(c_auth_tag.as_bytes(), &eph_transcript),
         &c_sig,
     )?;
 
-    // Flight 4 (ENCRYPTED): Send Server identity + signature
-    let s_sig = identity.sign(&build_auth_payload(b"valise-v2-server-auth", &eph_transcript))?;
+    let s_sig = identity.sign(&build_auth_payload(s_auth_tag.as_bytes(), &eph_transcript))?;
     let s_auth_bytes = serde_json::to_vec(&IdentityAuthPacket {
         device_id: identity.device_id.clone(),
         device_name: device_name.to_string(),
@@ -503,7 +587,12 @@ pub async fn handshake_server(
     })?;
     enc.write_frame(FRAME_TYPE_CONTROL, &s_auth_bytes).await?;
 
-    let sas_code = compute_sas_code(&eph_transcript, &c_id_pub, &identity.public_key);
+    let sas_code = compute_sas_code(
+        &profile.protocol_tag,
+        &eph_transcript,
+        &c_id_pub,
+        &identity.public_key,
+    );
     Ok((
         enc,
         PeerHandshakeInfo {
@@ -515,43 +604,97 @@ pub async fn handshake_server(
     ))
 }
 
+/// Convenience wrapper using the Valise profile.
+pub async fn handshake_client(
+    stream: TcpStream,
+    identity: &DeviceIdentity,
+    device_name: &str,
+) -> Result<(EncryptedStream, PeerHandshakeInfo)> {
+    handshake_client_with_profile(stream, identity, device_name, &MeshProfile::valise()).await
+}
+
+/// Convenience wrapper using the Valise profile.
+pub async fn handshake_server(
+    stream: TcpStream,
+    identity: &DeviceIdentity,
+    device_name: &str,
+) -> Result<(EncryptedStream, PeerHandshakeInfo)> {
+    handshake_server_with_profile(stream, identity, device_name, &MeshProfile::valise()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn test_handshake_and_encrypted_frames() {
+    async fn test_handshake_and_encrypted_frames_and_domain_separation() {
         let server_id = DeviceIdentity::generate_ephemeral_for_test().unwrap();
         let client_id = DeviceIdentity::generate_ephemeral_for_test().unwrap();
+        let signet_profile = MeshProfile::new("signet", "Signet", "signet-v1", 47757);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        let p_srv = signet_profile.clone();
         let server_task = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let (mut enc, peer) = handshake_server(sock, &server_id, "server").await.unwrap();
+            let (mut enc, peer) = handshake_server_with_profile(sock, &server_id, "server", &p_srv)
+                .await
+                .unwrap();
             let (ft, msg) = enc.read_frame().await.unwrap();
             assert_eq!(ft, FRAME_TYPE_CONTROL);
-            assert_eq!(msg, b"hello encrypted world");
-            enc.write_frame(FRAME_TYPE_BLOCK, b"chunk-data-123")
+            assert_eq!(msg, b"hello signet world");
+            enc.write_frame(FRAME_TYPE_BLOCK, b"secret-delta")
                 .await
                 .unwrap();
             peer
         });
 
         let sock = TcpStream::connect(addr).await.unwrap();
-        let (mut c_enc, c_peer) = handshake_client(sock, &client_id, "client").await.unwrap();
+        let (mut c_enc, c_peer) =
+            handshake_client_with_profile(sock, &client_id, "client", &signet_profile)
+                .await
+                .unwrap();
         c_enc
-            .write_frame(FRAME_TYPE_CONTROL, b"hello encrypted world")
+            .write_frame(FRAME_TYPE_CONTROL, b"hello signet world")
             .await
             .unwrap();
         let (ft, reply) = c_enc.read_frame().await.unwrap();
         assert_eq!(ft, FRAME_TYPE_BLOCK);
-        assert_eq!(reply, b"chunk-data-123");
+        assert_eq!(reply, b"secret-delta");
 
         let s_peer = server_task.await.unwrap();
         assert_eq!(c_peer.sas_code, s_peer.sas_code);
         assert_eq!(s_peer.device_id, client_id.device_id);
+    }
+
+    #[tokio::test]
+    async fn test_external_hardware_signer_identity() {
+        struct MockHwSigner(DeviceIdentity);
+        impl ExternalP256Signer for MockHwSigner {
+            fn sign_p1363(&self, message: &[u8]) -> Result<Vec<u8>> {
+                self.0.sign(message)
+            }
+        }
+        let inner = DeviceIdentity::generate_ephemeral_for_test().unwrap();
+        let pub_bytes = inner.public_key.clone();
+        let expected_id = inner.device_id.clone();
+        let hw_id =
+            DeviceIdentity::from_external_signer(pub_bytes, Arc::new(MockHwSigner(inner))).unwrap();
+        assert_eq!(hw_id.device_id, expected_id);
+
+        let server_id = DeviceIdentity::generate_ephemeral_for_test().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            handshake_server(sock, &server_id, "srv").await.unwrap().1
+        });
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let (_, c_peer) = handshake_client(sock, &hw_id, "hw-phone").await.unwrap();
+        let s_peer = srv.await.unwrap();
+        assert_eq!(c_peer.sas_code, s_peer.sas_code);
+        assert_eq!(s_peer.device_id, expected_id);
     }
 }

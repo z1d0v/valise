@@ -2651,6 +2651,21 @@ ApplicationWindow {
                                                         font.weight: Font.DemiBold
                                                     }
                                                 }
+                                                Rectangle {
+                                                    visible: !!modelData.is_blind_anchor
+                                                    radius: 6
+                                                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
+                                                    implicitWidth: blindLbl.implicitWidth + 10
+                                                    implicitHeight: 18
+                                                    Text {
+                                                        id: blindLbl
+                                                        anchors.centerIn: parent
+                                                        text: "Blind Anchor"
+                                                        color: Theme.accent
+                                                        font.pixelSize: 10
+                                                        font.weight: Font.DemiBold
+                                                    }
+                                                }
                                                 Item { Layout.fillWidth: true }
                                             }
                                             Text {
@@ -3498,6 +3513,30 @@ ApplicationWindow {
                                             subtle: true
                                             text: "Copy"
                                             onClicked: Daemon.copyText(Daemon.formattedId)
+                                        }
+                                    }
+                                    Rectangle {
+                                        visible: Daemon.vaultKeyFingerprint.length > 0
+                                        Layout.fillWidth: true
+                                        height: 1
+                                        color: Theme.border
+                                        opacity: 0.6
+                                    }
+                                    RowLayout {
+                                        visible: Daemon.vaultKeyFingerprint.length > 0
+                                        Layout.fillWidth: true
+                                        Text { text: "Vault Key"; color: Theme.muted; font.pixelSize: 12 }
+                                        Item { Layout.fillWidth: true }
+                                        Text {
+                                            text: Daemon.vaultKeyFingerprint
+                                            color: Theme.accent
+                                            font.family: "monospace"
+                                            font.pixelSize: 11
+                                        }
+                                        ActionBtn {
+                                            subtle: true
+                                            text: "Copy"
+                                            onClicked: Daemon.copyText(Daemon.vaultKeyFingerprint)
                                         }
                                     }
                                     Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border; opacity: 0.6 }
