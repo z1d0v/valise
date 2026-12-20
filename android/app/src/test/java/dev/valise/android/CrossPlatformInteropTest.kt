@@ -89,7 +89,7 @@ class CrossPlatformInteropTest {
             "--port", syncPort.toString(),
             "--api-port", apiPort.toString(),
             "--open-pairing"
-        ).redirectErrorStream(true).start()
+        ).apply { environment()["VALISE_DISABLE_MDNS"] = "1" }.redirectErrorStream(true).start()
 
         try {
             var ready = false
@@ -223,7 +223,7 @@ class CrossPlatformInteropTest {
         val daemon = ProcessBuilder(
             rustBin.absolutePath, "--data-dir", srvData.absolutePath,
             "daemon", "--name", "omarchy-server", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
-        ).redirectErrorStream(true).start()
+        ).apply { environment()["VALISE_DISABLE_MDNS"] = "1" }.redirectErrorStream(true).start()
 
         try {
             var ready = false
@@ -298,7 +298,7 @@ class CrossPlatformInteropTest {
         val daemon = ProcessBuilder(
             rustBin.absolutePath, "--data-dir", srvData.absolutePath,
             "daemon", "--name", "omarchy-srv", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
-        ).redirectErrorStream(true).start()
+        ).apply { environment()["VALISE_DISABLE_MDNS"] = "1" }.redirectErrorStream(true).start()
 
         try {
             var ready = false
@@ -369,7 +369,7 @@ class CrossPlatformInteropTest {
         val daemon = ProcessBuilder(
             rustBin.absolutePath, "--data-dir", srvData.absolutePath,
             "daemon", "--name", "omarchy-srv", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
-        ).redirectErrorStream(true).start()
+        ).apply { environment()["VALISE_DISABLE_MDNS"] = "1" }.redirectErrorStream(true).start()
 
         try {
             var ready = false
@@ -431,7 +431,7 @@ class CrossPlatformInteropTest {
         val daemon = ProcessBuilder(
             rustBin.absolutePath, "--data-dir", srvData.absolutePath,
             "daemon", "--name", "omarchy-srv", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
-        ).redirectErrorStream(true).start()
+        ).apply { environment()["VALISE_DISABLE_MDNS"] = "1" }.redirectErrorStream(true).start()
 
         try {
             var ready = false
@@ -501,7 +501,7 @@ class CrossPlatformInteropTest {
         val daemon = ProcessBuilder(
             rustBin.absolutePath, "--data-dir", srvData.absolutePath,
             "daemon", "--name", "omarchy-srv", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
-        ).redirectErrorStream(true).start()
+        ).apply { environment()["VALISE_DISABLE_MDNS"] = "1" }.redirectErrorStream(true).start()
 
         try {
             var ready = false
@@ -633,7 +633,7 @@ class CrossPlatformInteropTest {
         val daemon = ProcessBuilder(
             rustBin.absolutePath, "--data-dir", srvData.absolutePath,
             "daemon", "--name", "omarchy-srv", "--port", syncPort.toString(), "--api-port", apiPort.toString(), "--open-pairing"
-        ).redirectErrorStream(true).start()
+        ).apply { environment()["VALISE_DISABLE_MDNS"] = "1" }.redirectErrorStream(true).start()
 
         try {
             var ready = false

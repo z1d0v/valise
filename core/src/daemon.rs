@@ -589,30 +589,33 @@ pub async fn run_daemon(daemon: Arc<DaemonHandle>) -> Result<()> {
     });
 
     // 2. Spawn mDNS LAN / Wi-Fi Direct advertiser & browser with dynamic interface hot-plug
-    let mdns_daemon = daemon.clone();
-    let info_provider = Arc::new(move || {
-        let folders = mdns_daemon
-            .db
-            .list_folders()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|f| f.enabled)
-            .map(|f| f.folder_id)
-            .collect();
-        LocalAdvertiseInfo {
-            device_id: mdns_daemon.identity.device_id.clone(),
-            device_name: mdns_daemon.device_name.clone(),
-            port: mdns_daemon.sync_port,
-            folders,
-        }
-    });
-    let disc_daemon = daemon.clone();
-    let discoverable_check = Arc::new(move || disc_daemon.is_discoverable());
-    let discovered = daemon.discovered.clone();
-    let own_id = daemon.identity.device_id.clone();
-    tokio::spawn(async move {
-        run_mdns_service(info_provider, discoverable_check, discovered, own_id).await;
-    });
+    //    (skip when VALISE_DISABLE_MDNS=1 so local test daemons never advertise onto the host LAN)
+    if std::env::var("VALISE_DISABLE_MDNS").as_deref() != Ok("1") {
+        let mdns_daemon = daemon.clone();
+        let info_provider = Arc::new(move || {
+            let folders = mdns_daemon
+                .db
+                .list_folders()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| f.enabled)
+                .map(|f| f.folder_id)
+                .collect();
+            LocalAdvertiseInfo {
+                device_id: mdns_daemon.identity.device_id.clone(),
+                device_name: mdns_daemon.device_name.clone(),
+                port: mdns_daemon.sync_port,
+                folders,
+            }
+        });
+        let disc_daemon = daemon.clone();
+        let discoverable_check = Arc::new(move || disc_daemon.is_discoverable());
+        let discovered = daemon.discovered.clone();
+        let own_id = daemon.identity.device_id.clone();
+        tokio::spawn(async move {
+            run_mdns_service(info_provider, discoverable_check, discovered, own_id).await;
+        });
+    }
 
     // 3. Real-time Linux inotify watcher -> triggers instant rescan & push within ~400ms!
     let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<()>();
