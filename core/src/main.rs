@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use valise::crypto::{format_device_id, DeviceIdentity};
-use valise::daemon::{run_daemon, DaemonHandle};
+use valise::daemon::{load_or_generate_api_token, run_daemon, DaemonHandle};
 use valise::scanner::scan_folder;
 use valise::state::StateDb;
 use valise::sync::sync_with_peer;
@@ -39,6 +39,8 @@ enum Commands {
     },
     /// Show this device's cryptographic Device ID
     Id,
+    /// Print the local 0600 bearer token for authenticating to the loopback control API
+    Token,
     /// Manage selected sync folders
     Folder {
         #[command(subcommand)]
@@ -160,6 +162,10 @@ async fn main() -> Result<()> {
             println!("Device ID (raw)      : {}", id.device_id);
             println!("Device ID (formatted): {}", format_device_id(&id.device_id));
             println!("Public Key (base64)  : {}", id.public_key_b64());
+        }
+        Commands::Token => {
+            let token = load_or_generate_api_token(&data_dir.join("api.token"))?;
+            println!("{token}");
         }
         Commands::Folder { action } => {
             let id = DeviceIdentity::load_or_generate(&data_dir.join("identity.key"))?;

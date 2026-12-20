@@ -51,12 +51,46 @@ DaemonClient::DaemonClient(const QString &apiBase, QObject *parent)
         emit toastChanged();
     });
 
+    loadApiToken();
     refresh();
     refreshFiles();
 }
 
 DaemonClient::~DaemonClient() {
     clearPdfPreview();
+}
+
+void DaemonClient::loadApiToken() {
+    const QString envTok = qEnvironmentVariable("VALISE_API_TOKEN").trimmed();
+    if (!envTok.isEmpty()) {
+        m_apiToken = envTok;
+        return;
+    }
+    QString dataDir = qEnvironmentVariable("VALISE_DATA_DIR").trimmed();
+    if (dataDir.isEmpty()) {
+        const QString xdg = qEnvironmentVariable("XDG_DATA_HOME").trimmed();
+        dataDir = xdg.isEmpty()
+            ? (QDir::homePath() + QStringLiteral("/.local/share/valise"))
+            : (xdg + QStringLiteral("/valise"));
+    }
+    QFile f(QDir(dataDir).filePath(QStringLiteral("api.token")));
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QString tok = QString::fromUtf8(f.readAll()).trimmed();
+        if (!tok.isEmpty()) {
+            m_apiToken = tok;
+        }
+    }
+}
+
+QNetworkRequest DaemonClient::makeRequest(const QUrl &url) {
+    if (m_apiToken.isEmpty()) {
+        loadApiToken();
+    }
+    QNetworkRequest req(url);
+    if (!m_apiToken.isEmpty()) {
+        req.setRawHeader("Authorization", QByteArray("Bearer ") + m_apiToken.toUtf8());
+    }
+    return req;
 }
 
 void DaemonClient::setToast(const QString &msg) {
@@ -92,11 +126,15 @@ void DaemonClient::startLocalDaemon() {
 }
 
 void DaemonClient::refresh() {
-    QNetworkRequest req(QUrl(m_apiBase + QStringLiteral("/api/status")));
+    QNetworkRequest req = makeRequest(QUrl(m_apiBase + QStringLiteral("/api/status")));
     auto *reply = m_nam.get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
+            const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (statusCode == 401) {
+                loadApiToken();
+            }
             ++m_failedPolls;
             if (!m_triedAutoStart && m_failedPolls >= 3) {
                 m_triedAutoStart = true;
@@ -250,10 +288,15 @@ void DaemonClient::refreshFiles() {
     if (!m_searchQuery.trimmed().isEmpty()) q.addQueryItem(QStringLiteral("q"), m_searchQuery.trimmed());
     url.setQuery(q);
 
-    auto *reply = m_nam.get(QNetworkRequest(url));
+    auto *reply = m_nam.get(makeRequest(url));
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) return;
+        if (reply->error() != QNetworkReply::NoError) {
+            if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 401) {
+                loadApiToken();
+            }
+            return;
+        }
         const auto doc = QJsonDocument::fromJson(reply->readAll());
         if (!doc.isObject()) return;
         const auto obj = doc.object();
@@ -520,10 +563,15 @@ void DaemonClient::moveFiles(const QStringList &relPaths, const QString &targetD
 }
 
 void DaemonClient::refreshAllFolders() {
-    auto *reply = m_nam.get(QNetworkRequest(QUrl(m_apiBase + QStringLiteral("/api/files/dirs"))));
+    auto *reply = m_nam.get(makeRequest(QUrl(m_apiBase + QStringLiteral("/api/files/dirs"))));
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) return;
+        if (reply->error() != QNetworkReply::NoError) {
+            if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 401) {
+                loadApiToken();
+            }
+            return;
+        }
         const auto doc = QJsonDocument::fromJson(reply->readAll());
         if (!doc.isObject()) return;
         QStringList dirs;
@@ -670,13 +718,16 @@ void DaemonClient::setDiscoverable(bool enabled) {
 }
 
 void DaemonClient::postJson(const QString &endpoint, const QVariantMap &payload, const QString &successHint, bool reloadFiles) {
-    QNetworkRequest req(QUrl(m_apiBase + endpoint));
+    QNetworkRequest req = makeRequest(QUrl(m_apiBase + endpoint));
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     const QByteArray body = QJsonDocument::fromVariant(payload).toJson(QJsonDocument::Compact);
 
     auto *reply = m_nam.post(req, body);
     connect(reply, &QNetworkReply::finished, this, [this, reply, successHint, reloadFiles]() {
         reply->deleteLater();
+        if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 401) {
+            loadApiToken();
+        }
         const auto doc = QJsonDocument::fromJson(reply->readAll());
         if (doc.isObject() && doc.object().contains(QStringLiteral("error"))) {
             setToast(doc.object().value(QStringLiteral("error")).toString());

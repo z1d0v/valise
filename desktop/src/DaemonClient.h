@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QNetworkAccessManager>
+#include <QNetworkRequest>
 #include <QObject>
 #include <QTimer>
 #include <QVariantList>
@@ -149,10 +150,13 @@ signals:
     void pdfPreviewReady(const QString &relPath, const QStringList &pageUrls, const QString &error);
 
 private:
+    QNetworkRequest makeRequest(const QUrl &url);
+    void loadApiToken();
     void postJson(const QString &endpoint, const QVariantMap &payload, const QString &successHint = QString(), bool reloadFiles = false);
     void setToast(const QString &msg);
 
     QString m_apiBase;
+    QString m_apiToken;
     QNetworkAccessManager m_nam;
     PortalFilePicker m_picker{this};
     QTimer m_pollTimer;

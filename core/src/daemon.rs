@@ -35,6 +35,7 @@ pub struct DaemonHandle {
     pub device_name: String,
     pub sync_port: u16,
     pub api_port: u16,
+    pub api_token: String,
     pub db: StateDb,
     pub discovered: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     pub wifi_direct: WifiDirectManager,
@@ -81,6 +82,55 @@ pub fn default_vault_dir() -> PathBuf {
     PathBuf::from(home).join("Valise")
 }
 
+/// Loads or creates a 256-bit random hex bearer token with strict 0600 permissions for the local
+/// loopback control API so unauthenticated browser tabs or other local users cannot invoke it.
+pub fn load_or_generate_api_token(path: &std::path::Path) -> Result<String> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let trimmed = existing.trim().to_string();
+        if trimmed.len() >= 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+            return Ok(trimmed);
+        }
+    }
+
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut raw = [0u8; 32];
+    rng.fill(&mut raw)
+        .map_err(|_| anyhow::anyhow!("CSPRNG failure generating API token"))?;
+    let token = hex::encode(raw);
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("token.tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(token.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, format!("{token}\n"))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(token)
+}
+
 impl DaemonHandle {
     pub fn new(
         data_dir: &PathBuf,
@@ -89,7 +139,14 @@ impl DaemonHandle {
         api_port: u16,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
-        let identity = Arc::new(DeviceIdentity::load_or_generate(&data_dir.join("identity.key"))?);
+        let id_path = data_dir.join("identity.key");
+        let identity = Arc::new(DeviceIdentity::load_or_generate(&id_path)?);
+        let api_token = load_or_generate_api_token(&data_dir.join("api.token"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600));
+        }
         let db = StateDb::open(&data_dir.join("state.db"))?;
 
         // Zero-setup unified Drive: ensure default "vault" folder exists automatically
@@ -111,6 +168,7 @@ impl DaemonHandle {
             device_name,
             sync_port,
             api_port,
+            api_token,
             db,
             discovered: Arc::new(RwLock::new(HashMap::new())),
             wifi_direct: WifiDirectManager::new(sync_port),

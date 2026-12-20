@@ -227,11 +227,43 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
     let query = parse_query_params(&raw_path);
 
     let mut content_len = 0usize;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut auth_token: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                content_len = val.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("host") {
+                host_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_header = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("authorization") {
+                if let Some(tok) = val
+                    .strip_prefix("Bearer ")
+                    .or_else(|| val.strip_prefix("bearer "))
+                {
+                    auth_token = Some(tok.trim().to_string());
+                }
+            } else if k.eq_ignore_ascii_case("x-valise-token") && auth_token.is_none() {
+                auth_token = Some(val.to_string());
             }
+        }
+    }
+
+    // Defend against DNS rebinding and cross-origin browser requests from untrusted pages.
+    if let Some(ref host) = host_header {
+        if !is_valid_local_host(host, daemon.api_port) {
+            send_json(&mut stream, 403, json!({ "error": "forbidden host" })).await?;
+            return Ok(());
+        }
+    }
+    if let Some(ref origin) = origin_header {
+        if !is_valid_local_origin(origin, daemon.api_port) {
+            send_json(&mut stream, 403, json!({ "error": "cross-origin requests are blocked" }))
+                .await?;
+            return Ok(());
         }
     }
 
@@ -246,8 +278,19 @@ async fn handle_http(mut stream: TcpStream, daemon: Arc<DaemonHandle>) -> Result
     let body = &buf[header_end..(header_end + content_len).min(total)];
 
     if method == "OPTIONS" {
-        send_response(&mut stream, 204, "text/plain", b"").await?;
+        send_response(&mut stream, 403, "text/plain", b"Forbidden").await?;
         return Ok(());
+    }
+
+    if path.starts_with("/api/") {
+        let authorized = auth_token
+            .as_deref()
+            .map(|tok| constant_time_eq(tok.as_bytes(), daemon.api_token.as_bytes()))
+            .unwrap_or(false);
+        if !authorized {
+            send_json(&mut stream, 401, json!({ "error": "unauthorized" })).await?;
+            return Ok(());
+        }
     }
 
     match (method.as_str(), path.as_str()) {
@@ -744,18 +787,48 @@ async fn send_response(
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
         _ => "Error",
     };
     let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await?;
     Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_valid_local_host(host: &str, api_port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1"
+        || h == format!("127.0.0.1:{api_port}")
+        || h == "localhost"
+        || h == format!("localhost:{api_port}")
+        || h == "[::1]"
+        || h == format!("[::1]:{api_port}")
+}
+
+fn is_valid_local_origin(origin: &str, api_port: u16) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{api_port}")
+        || o == format!("http://localhost:{api_port}")
+        || o == format!("http://[::1]:{api_port}")
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -809,14 +882,26 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 </nav>
 <main id="view"></main>
 <script>
-let curTab='files', curPath='', curQ='', st=null, files=[];
-async function post(u,b){ await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}); await load(); }
+let curTab='files', curPath='', curQ='', st=null, files=[], authPrompted=false;
+function apiHeaders(extra){ const t = sessionStorage.getItem('valise_token')||''; return Object.assign(t?{'Authorization':'Bearer '+t}:{}, extra||{}); }
+async function apiFetch(u, opts){
+  const r = await fetch(u, Object.assign({}, opts||{}, {headers: apiHeaders((opts&&opts.headers)||{})}));
+  if(r.status===401 && !authPrompted){
+    authPrompted=true;
+    const tok = prompt('Enter local Valise API token (run `valise token` in a terminal):');
+    if(tok && tok.trim()){ sessionStorage.setItem('valise_token', tok.trim()); authPrompted=false; return apiFetch(u, opts); }
+  }
+  return r;
+}
+async function post(u,b){ await apiFetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}); await load(); }
 function fmtB(b){ if(!b)return '—'; if(b<1024)return b+' B'; if(b<1048576)return (b/1024).toFixed(1)+' KB'; return (b/1048576).toFixed(1)+' MB'; }
 function fmtD(ms){ return ms ? new Date(ms).toLocaleDateString() : '—'; }
 function tab(t){ curTab=t; ['files','sync','pair'].forEach(x=>document.getElementById('n-'+x).classList.toggle('active',x===t)); render(); }
 async function load(){
-  st = await (await fetch('/api/status')).json();
-  const fr = await (await fetch(`/api/files?path=${encodeURIComponent(curPath)}&q=${encodeURIComponent(curQ)}`)).json();
+  const sr = await apiFetch('/api/status');
+  if(!sr.ok) return;
+  st = await sr.json();
+  const fr = await (await apiFetch(`/api/files?path=${encodeURIComponent(curPath)}&q=${encodeURIComponent(curQ)}`)).json();
   files = fr.entries || [];
   document.getElementById('foot').textContent = st.device_name;
   render();
@@ -860,3 +945,96 @@ load(); setInterval(load, 2500);
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    async fn send_raw(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn test_api_enforces_bearer_token_and_blocks_cors_and_dns_rebinding() {
+        let dir = TempDir::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let daemon = DaemonHandle::new(&dir.path().to_path_buf(), "test-node".into(), 0, addr.port())
+            .unwrap();
+        let token = daemon.api_token.clone();
+        assert_eq!(token.len(), 64);
+
+        let srv_daemon = daemon.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = handle_http(stream, srv_daemon.clone()).await;
+            }
+        });
+
+        // 1. Unauthenticated request must fail with 401
+        let r1 = send_raw(
+            addr,
+            &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port()),
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 401 "), "got: {r1}");
+        assert!(!r1.contains("Access-Control-Allow-Origin"));
+
+        // 2. Wrong bearer token must fail with 401
+        let r2 = send_raw(
+            addr,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer deadbeef\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 401 "), "got: {r2}");
+
+        // 3. Cross-origin Origin header must be blocked with 403 even with valid token
+        let r3 = send_raw(
+            addr,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {}\r\n\r\n",
+                addr.port(),
+                token
+            ),
+        )
+        .await;
+        assert!(r3.starts_with("HTTP/1.1 403 "), "got: {r3}");
+
+        // 4. Non-loopback Host header (DNS rebinding) must be blocked with 403
+        let r4 = send_raw(
+            addr,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: rebind.evil.example:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+                addr.port(),
+                token
+            ),
+        )
+        .await;
+        assert!(r4.starts_with("HTTP/1.1 403 "), "got: {r4}");
+
+        // 5. Valid loopback request with Bearer token succeeds with 200 and no wildcard CORS
+        let r5 = send_raw(
+            addr,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+                addr.port(),
+                token
+            ),
+        )
+        .await;
+        assert!(r5.starts_with("HTTP/1.1 200 OK"), "got: {r5}");
+        assert!(!r5.contains("Access-Control-Allow-Origin"));
+        assert!(r5.contains("\"device_name\":\"test-node\""));
+
+        let _ = srv.await;
+    }
+}
