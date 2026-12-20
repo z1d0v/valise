@@ -1073,7 +1073,15 @@ pub async fn handle_incoming_session_with_progress(
         .peer_addr()
         .map(|a| format!("{}:{}", a.ip(), crate::DEFAULT_SYNC_PORT))
         .unwrap_or_else(|_| "unknown".into());
-    let (mut enc, peer_info) = handshake_server(stream, identity, device_name).await?;
+    let (mut enc, peer_info) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        handshake_server(stream, identity, device_name),
+    )
+    .await
+    .map_err(|_| anyhow!("handshake timed out from {remote_addr}"))??;
+    if peer_info.device_id == identity.device_id {
+        bail!("ignoring self-connection from {remote_addr}");
+    }
 
     let mut summary = SessionSummary {
         peer_id: peer_info.device_id.clone(),
@@ -1212,7 +1220,15 @@ pub async fn sync_with_peer_progress(
     .await
     .map_err(|_| anyhow!("timed out connecting to peer at {addr}"))?
     .with_context(|| format!("failed connecting to peer at {addr}"))?;
-    let (mut enc, peer_info) = handshake_client(stream, identity, device_name).await?;
+    let (mut enc, peer_info) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        handshake_client(stream, identity, device_name),
+    )
+    .await
+    .map_err(|_| anyhow!("handshake timed out with {addr}"))??;
+    if peer_info.device_id == identity.device_id {
+        bail!("refusing self-connection to {addr}");
+    }
 
     let mut summary = SessionSummary {
         peer_id: peer_info.device_id.clone(),
